@@ -1,0 +1,163 @@
+"""peewee-async database initialization and helpers.
+
+沿用 ir-ops DatabaseManager 结构, 加 ops 库 + 迁移. M1 核心改动:
+- 新增 ops 数据库代理
+- 建表从 ir-ops 的 create_tables(safe=True) 改为 playhouse.migrate 版本化迁移
+- auth/logs 库 M1 暂沿用 ir-ops 自动建表兜底(无模型, 留空表组)
+"""
+
+from __future__ import annotations
+
+import inspect
+from typing import Dict, Optional
+
+import peewee_async
+from loguru import logger as log
+
+from src.config import DatabaseSettings, Settings
+from src.database.models import (
+    Artefact,
+    Job,
+    LeafRegistration,
+    NodeInstance,
+    SchemaVersion,
+    Span,
+    Trigger,
+    WorkflowTemplate,
+    auth_database_proxy,
+    guardrail_database_proxy,
+    logs_database_proxy,
+    ops_database_proxy,
+)
+
+
+class DatabaseManager:
+    """管理多数据库连接(沿用 ir-ops 风格, 适配 peewee-async 2.x).
+
+    2.x 变化: PooledPostgresqlDatabase → PostgresqlDatabase(内置池化 via backend).
+    AioModel 的 aio_create/aio_get_or_none/aio_save/query.aio_execute 在 2.x 保留.
+    """
+
+    def __init__(self) -> None:
+        self._databases: Dict[str, peewee_async.PostgresqlDatabase] = {}
+        self._settings: Optional[Settings] = None
+
+    def initialize(self, settings: Settings) -> None:
+        self._settings = settings
+        self._init_database("ops", settings.ops_database)
+        self._init_database("guardrail", settings.guardrail_database)
+        self._init_database("auth", settings.auth_database)
+        self._init_database("logs", settings.logs_database)
+
+        # 绑定代理
+        ops_database_proxy.initialize(self._databases["ops"])
+        guardrail_database_proxy.initialize(self._databases["guardrail"])
+        auth_database_proxy.initialize(self._databases["auth"])
+        logs_database_proxy.initialize(self._databases["logs"])
+
+    def _init_database(
+        self, name: str, db_settings: DatabaseSettings
+    ) -> peewee_async.PostgresqlDatabase:
+        database = peewee_async.PostgresqlDatabase(
+            db_settings.name,
+            user=db_settings.user,
+            password=db_settings.password,
+            host=db_settings.host,
+            port=db_settings.port,
+        )
+        try:
+            database.connect()
+        except Exception as e:
+            log.error("{} 数据库连接失败: {}, 尝试建库", name, e)
+            temp_db = peewee_async.PostgresqlDatabase(
+                "postgres",
+                user=db_settings.user,
+                password=db_settings.password,
+                host=db_settings.host,
+                port=db_settings.port,
+            )
+            temp_db.connect()
+            temp_db.set_allow_sync(True)
+            temp_db.execute_sql(f'''CREATE DATABASE "{db_settings.name}"''')
+            log.info("Create database {}", db_settings.name)
+            temp_db.close()
+            database.connect()
+        database.set_allow_sync(False)
+        self._databases[name] = database
+        return database
+
+    def get_database(self, name: str) -> peewee_async.PostgresqlDatabase:
+        if name not in self._databases:
+            raise RuntimeError(f"Database '{name}' has not been initialised.")
+        return self._databases[name]
+
+    def get_ops_database(self) -> peewee_async.PostgresqlDatabase:
+        return self.get_database("ops")
+
+    def get_guardrail_database(self) -> peewee_async.PostgresqlDatabase:
+        return self.get_database("guardrail")
+
+    async def close_all(self) -> None:
+        for name, database in self._databases.items():
+            close_callable = getattr(database, "close", None)
+            if callable(close_callable):
+                result = close_callable()
+                if inspect.isawaitable(result):
+                    await result
+            log.info("已关闭 {} 数据库连接", name)
+        self._databases.clear()
+
+
+# ---- module-level helpers (沿用 ir-ops 接口) ----
+
+_db_manager: Optional[DatabaseManager] = None
+
+
+def init_database(settings: Settings) -> DatabaseManager:
+    global _db_manager
+    _db_manager = DatabaseManager()
+    _db_manager.initialize(settings)
+    return _db_manager
+
+
+def get_database_manager() -> DatabaseManager:
+    if _db_manager is None:
+        raise RuntimeError("databases have not been initialised.")
+    return _db_manager
+
+
+def get_ops_database() -> peewee_async.PostgresqlDatabase:
+    return get_database_manager().get_ops_database()
+
+
+def get_guardrail_database() -> peewee_async.PostgresqlDatabase:
+    return get_database_manager().get_guardrail_database()
+
+
+async def close_database() -> None:
+    global _db_manager
+    if _db_manager is None:
+        return
+    await _db_manager.close_all()
+    _db_manager = None
+
+
+def run_all_migrations(db_manager: DatabaseManager) -> None:
+    """对 ops / guardrail 库跑未应用的迁移."""
+    from src.database.migrate_runner import run_migrations
+
+    for name in ("ops", "guardrail"):
+        db = db_manager.get_database(name)
+        with db.allow_sync():
+            run_migrations(db, name)
+
+
+__all__ = [
+    "DatabaseManager",
+    "init_database",
+    "close_database",
+    "get_database_manager",
+    "get_ops_database",
+    "get_guardrail_database",
+    "run_all_migrations",
+]

@@ -1,0 +1,180 @@
+"""Environment-driven application settings (沿用 ir-ops 同构风格)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import Final
+
+from dotenv import load_dotenv
+
+ENV_FILE: Final[str] = os.getenv("ENV_FILE", ".env")
+
+
+def _load_env() -> None:
+    load_dotenv(ENV_FILE)
+
+
+def _require_env(name: str) -> str:
+    value = os.getenv(name)
+    if value is None or value == "":
+        raise ValueError(f"Environment variable '{name}' is required.")
+    return value
+
+
+def _int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    return int(raw) if raw and raw != "" else default
+
+
+@dataclass(frozen=True)
+class ServerSettings:
+    port: int
+
+    @classmethod
+    def from_env(cls) -> "ServerSettings":
+        return cls(port=_int_env("PORT", 8000))
+
+
+@dataclass(frozen=True)
+class DatabaseSettings:
+    name: str
+    host: str
+    port: int
+    user: str
+    password: str
+
+    @classmethod
+    def from_env(cls, prefix: str) -> "DatabaseSettings":
+        return cls(
+            name=_require_env(f"{prefix}_DATABASE_NAME"),
+            host=_require_env(f"{prefix}_DATABASE_HOST"),
+            port=int(_require_env(f"{prefix}_DATABASE_PORT")),
+            user=_require_env(f"{prefix}_DATABASE_USER"),
+            password=_require_env(f"{prefix}_DATABASE_PASSWORD"),
+        )
+
+
+@dataclass(frozen=True)
+class JWTSettings:
+    secret: str
+    algorithm: str = "HS256"
+    access_token_expire_minutes: int = 30
+    refresh_token_expire_days: int = 7
+
+    @classmethod
+    def from_env(cls) -> "JWTSettings":
+        return cls(
+            secret=_require_env("JWT_SECRET"),
+            algorithm=os.getenv("JWT_ALGORITHM", "HS256"),
+            access_token_expire_minutes=_int_env("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", 30),
+            refresh_token_expire_days=_int_env("JWT_REFRESH_TOKEN_EXPIRE_DAYS", 7),
+        )
+
+
+@dataclass(frozen=True)
+class PasswordSettings:
+    bcrypt_rounds: int = 12
+    min_length: int = 8
+
+    @classmethod
+    def from_env(cls) -> "PasswordSettings":
+        return cls(
+            bcrypt_rounds=_int_env("PASSWORD_BCRYPT_ROUNDS", 12),
+            min_length=_int_env("PASSWORD_MIN_LENGTH", 8),
+        )
+
+
+@dataclass(frozen=True)
+class RateLimitSettings:
+    ip_per_minute: int = 100
+    user_per_minute: int = 5
+    lock_duration_minutes: int = 15
+
+    @classmethod
+    def from_env(cls) -> "RateLimitSettings":
+        return cls(
+            ip_per_minute=_int_env("RATE_LIMIT_IP_PER_MINUTE", 100),
+            user_per_minute=_int_env("RATE_LIMIT_USER_PER_MINUTE", 5),
+            lock_duration_minutes=_int_env("RATE_LIMIT_LOCK_DURATION_MINUTES", 15),
+        )
+
+
+@dataclass(frozen=True)
+class AuthSettings:
+    jwt: JWTSettings
+    password: PasswordSettings
+    rate_limit: RateLimitSettings
+
+    @classmethod
+    def from_env(cls) -> "AuthSettings":
+        return cls(
+            jwt=JWTSettings.from_env(),
+            password=PasswordSettings.from_env(),
+            rate_limit=RateLimitSettings.from_env(),
+        )
+
+
+@dataclass(frozen=True)
+class EngineSettings:
+    """引擎运行参数(M1 新增)."""
+    slot_pool_size: int = 8
+    queue_poll_interval_seconds: int = 2
+    circuit_failure_threshold: int = 5
+    circuit_cooldown_seconds: int = 60
+    circuit_half_open_probes: int = 1
+    worker_count: int = 1  # M1 单worker; M2 多worker>1 触发节点抢占分支
+
+    @classmethod
+    def from_env(cls) -> "EngineSettings":
+        return cls(
+            slot_pool_size=_int_env("SLOT_POOL_SIZE", 8),
+            queue_poll_interval_seconds=_int_env("QUEUE_POLL_INTERVAL_SECONDS", 2),
+            circuit_failure_threshold=_int_env("CIRCUIT_FAILURE_THRESHOLD", 5),
+            circuit_cooldown_seconds=_int_env("CIRCUIT_COOLDOWN_SECONDS", 60),
+            circuit_half_open_probes=_int_env("CIRCUIT_HALF_OPEN_PROBES", 1),
+            worker_count=_int_env("WORKER_COUNT", 1),
+        )
+
+
+@dataclass(frozen=True)
+class Settings:
+    server: ServerSettings
+    ops_database: DatabaseSettings
+    auth_database: DatabaseSettings
+    guardrail_database: DatabaseSettings
+    logs_database: DatabaseSettings
+    auth: AuthSettings
+    engine: EngineSettings
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        _load_env()
+        return cls(
+            server=ServerSettings.from_env(),
+            ops_database=DatabaseSettings.from_env("OPS"),
+            auth_database=DatabaseSettings.from_env("AUTH"),
+            guardrail_database=DatabaseSettings.from_env("GUARDRAIL"),
+            logs_database=DatabaseSettings.from_env("LOGS"),
+            auth=AuthSettings.from_env(),
+            engine=EngineSettings.from_env(),
+        )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings.from_env()
+
+
+__all__ = [
+    "ServerSettings",
+    "DatabaseSettings",
+    "JWTSettings",
+    "PasswordSettings",
+    "RateLimitSettings",
+    "AuthSettings",
+    "EngineSettings",
+    "Settings",
+    "get_settings",
+]

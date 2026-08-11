@@ -1,0 +1,297 @@
+"""WorkflowRunner: DAG 调度器(主轴二, 核心引擎).
+
+设计(商量结论):
+- 轮询驱动(③B): 节点跑完只改 status, 调度循环扫 pending 重捡; 失败重跑=改回 pending
+- 乐观锁占节点(claim_node_instance): M1 单worker不触发, M2多worker防重复
+- 幂等靠 handler(②): handler 查 checkpoint_data 决定是否重做副作用
+- 循环重试(④A): 新建 NodeInstance(attempt++/iteration++), 旧的 failed 留历史
+- 检查点恢复(②B): running 节点回退 pending, 调度器重捡(靠 handler 幂等)
+- 人在环中 gate: handler 返回 blocked -> Job 标 blocked 等审批
+
+run_job(job) 把一个 Job 从头跑到尾(或跑到 blocked/failed/cancelled).
+内部: 初始化首个节点 → 循环扫 pending 节点 → 跑 → 按 edges 推进/循环/收尾.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from loguru import logger as log
+
+from src.engine import dao
+from src.engine.node_handler import NodeContext, NodeResult, get_handler
+from src.engine.span_recorder import SpanRecorder
+from src.utils import generate_id
+
+
+class WorkflowRunner:
+    """单 Job 的 DAG 执行器. 一个 Job 一个实例."""
+
+    def __init__(self, job: Any, template: Any):
+        self.job = job
+        self.template = template
+        self.nodes_def: list[dict] = template.nodes  # [{node_id, kind, ...}]
+        self.edges_def: list[dict] = template.edges  # [{from, to, type, condition?, max_iter?}]
+        self._node_by_id: dict[str, dict] = {n["node_id"]: n for n in self.nodes_def}
+        self.span_rec = SpanRecorder(job.run_id)
+        self.root_span_id: Optional[str] = None
+
+    async def run(self) -> None:
+        """跑完整条 Job. 成功 → succeeded; 失败 → failed; gate → blocked."""
+        # 崩溃恢复: 把上次没跑完的 running 节点回退 pending
+        await dao.reset_running_nodes(self.job.id)
+        # 根 span
+        self.root_span_id = await self.span_rec.open(
+            name=f"job:{self.job.id}", kind="node",
+            parent_span_id=None, node_instance_id=None,
+        )
+        try:
+            await self._seed_start_nodes()
+            await self._drain_loop()
+            # 判定终态: 没有失败且无 pending/blocked → succeeded
+            await self._finalize()
+        except _JobCancelled:
+            await dao.finish_job(self.job.id, "cancelled")
+            await self.span_rec.close(self.root_span_id, status="err", error="cancelled")
+            return
+        except Exception as e:
+            log.exception("Job {} 执行异常", self.job.id)
+            await dao.finish_job(self.job.id, "failed", error=str(e))
+            await self.span_rec.close(self.root_span_id, status="err", error=str(e))
+            return
+        await self.span_rec.close(self.root_span_id, status=self._terminal_span_status())
+
+    # ---- 1. 初始化起始节点 ----
+
+    async def _seed_start_nodes(self) -> None:
+        """为无入边的节点建 pending NodeInstance(若尚未存在)."""
+        existing = await dao.get_nodes_for_job(self.job.id)
+        existing_node_ids = {n.node_id for n in existing}
+        # 入度=0 的节点 = 不是任何 edge 的 to
+        has_incoming = {e["to"] for e in self.edges_def}
+        start_nodes = [n for n in self.nodes_def if n["node_id"] not in has_incoming]
+        for nd in start_nodes:
+            if nd["node_id"] in existing_node_ids:
+                continue
+            await dao.create_node_instance(
+                job_id=self.job.id, node_id=nd["node_id"], kind=nd["kind"],
+                in_artefact_refs=[self.job.input_artefact_ref] if self.job.input_artefact_ref else [],
+                leaf_ref=nd.get("leaf_config", {}).get("leaf_ref"),
+                leaf_action=nd.get("leaf_config", {}).get("action"),
+                status="pending",
+            )
+
+    # ---- 2. 主循环: 扫 pending 节点跑 ----
+
+    async def _drain_loop(self) -> None:
+        """不断扫 pending 节点直到没有. 并行节点用 gather."""
+        while True:
+            # 取消检查(M1 简单重查 DB status)
+            job = await dao.get_job(self.job.id)
+            if job and job.status == "cancelled":
+                raise _JobCancelled()
+
+            pending = await dao.fetch_runnable_nodes(self.job.id)
+            if not pending:
+                return  # 跑完了 / 或全部 blocked
+            # 是否全部 blocked? 那就停(等审批)
+            all_nodes = await dao.get_nodes_for_job(self.job.id)
+            if not any(n.status == "pending" for n in all_nodes):
+                # 还有 running? 等下一轮
+                if any(n.status == "running" for n in all_nodes):
+                    await asyncio.sleep(0.1)
+                    continue
+                # 全是 succeeded/failed/blocked 终止态 -> 结束
+                return
+            # 并行跑本轮 pending(各自占节点)
+            await asyncio.gather(*[self._run_one(ni) for ni in pending])
+
+    async def _run_one(self, ni) -> None:
+        """执行单个 NodeInstance."""
+        # 乐观锁占节点
+        claimed = await dao.claim_node_instance(ni.id)
+        if claimed == 0:
+            return  # 被别的 worker 抢了(M2), 跳过
+        await dao.update_job_checkpoint(self.job.id, ni.id)
+        nd = self._node_by_id.get(ni.node_id)
+        if nd is None:
+            await dao.finish_node_instance(ni.id, "failed", error=f"模板无节点定义 {ni.node_id}")
+            return
+
+        # 组装 ctx
+        in_refs = ni.in_artefact_refs or []
+        in_artefacts = await dao.resolve_artefacts(list(in_refs))
+        checkpoint = ni.checkpoint_data or {}
+        ctx = NodeContext(
+            job_id=self.job.id, run_id=self.job.run_id,
+            node_instance=ni, node_id=ni.node_id, kind=ni.kind,
+            attempt=ni.attempt, iteration=ni.iteration,
+            in_artefacts=in_artefacts, leaf_config=nd.get("leaf_config", {}),
+            checkpoint_data=checkpoint,
+        )
+
+        node_span = await self.span_rec.open(
+            name=f"node:{ni.node_id}", kind="node",
+            parent_span_id=self.root_span_id, node_instance_id=ni.id,
+            iteration=ni.iteration,
+        )
+        t0 = datetime.now(timezone.utc)
+        try:
+            handler = get_handler(ni.kind)
+            result: NodeResult = await handler.run(ctx)
+        except asyncio.TimeoutError:
+            result = NodeResult(status="failed", error="timeout")
+        except Exception as e:
+            log.exception("Node {} handler 异常", ni.node_id)
+            result = NodeResult(status="failed", error=str(e))
+
+        duration = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
+        await self.span_rec.close(
+            node_span, result.status if result.status == "succeeded" else "err",
+            node_snapshot=result.node_snapshot, iteration=ni.iteration,
+            error=result.error, duration_ms=duration,
+        )
+
+        await self._apply_result(ni, nd, result)
+
+    # ---- 3. 落结果 + 边推进 ----
+
+    async def _apply_result(self, ni, nd: dict, result: NodeResult) -> None:
+        """根据 handler 结果落 NodeInstance 状态 + 决定下一步(推进/循环/gate)."""
+        if result.status == "succeeded":
+            out_ref = None
+            if result.out_artefact_kind:
+                out_ref = await dao.put_artefact(
+                    job_id=self.job.id, node_instance_id=ni.id, node_id=ni.node_id,
+                    kind=result.out_artefact_kind,
+                    payload=result.out_artefact_payload, url=result.out_artefact_url,
+                )
+            await dao.finish_node_instance(
+                ni.id, "succeeded", out_artefact_ref=out_ref,
+                checkpoint_data=result.checkpoint_data or ni.checkpoint_data,
+                duration_ms=None,
+            )
+            await self._schedule_downstream(ni, nd)
+
+        elif result.status == "blocked":
+            # 人在环中 gate
+            await dao.finish_node_instance(
+                ni.id, "blocked", checkpoint_data=result.checkpoint_data,
+                error=result.gate_reason,
+            )
+            await dao.set_job_blocked(self.job.id, result.gate_reason)
+
+        else:  # failed
+            policy = nd.get("failure_policy", {})
+            ptype = policy.get("type", "abort")
+            await dao.finish_node_instance(
+                ni.id, "failed", checkpoint_data=result.checkpoint_data, error=result.error,
+            )
+            if ptype == "retry" or ptype == "fallback":
+                await self._maybe_retry(ni, nd, policy)
+            elif ptype == "skip":
+                await self._schedule_downstream(ni, nd)
+            else:  # abort
+                await dao.finish_job(self.job.id, "failed", error=result.error)
+
+    async def _schedule_downstream(self, ni, nd: dict) -> None:
+        """succeeded/skip 后, 按 edges 推进后续节点.
+        seq: 父完成→建 pending 子节点(in_artefact_refs 收集各父 out_artefact_ref).
+        条件: condition 满足才推.
+        """
+        for edge in self.edges_def:
+            if edge["from"] != ni.node_id:
+                continue
+            if edge["type"] == "loop":
+                continue  # loop 在 retry 里处理
+            # 条件边
+            cond = edge.get("condition")
+            if cond and not _eval_condition(cond, {"node_id": ni.node_id}):
+                continue
+            to_id = edge["to"]
+            # 收集所有指向 to 的父节点 out_artefact_ref(join 场景: 等所有父 succeeded)
+            parent_edges = [e for e in self.edges_def if e["to"] == to_id and e["type"] in ("seq",)]
+            parent_node_ids = [e["from"] for e in parent_edges]
+            all_parents = await dao.get_nodes_for_job(self.job.id)
+            parent_nis = [n for n in all_parents if n.node_id in parent_node_ids]
+            # join: 等所有父都 succeeded 才建子节点
+            if not all(p.status == "succeeded" for p in parent_nis):
+                continue
+            # 已存在则不重复建
+            if any(n.node_id == to_id for n in all_parents):
+                continue
+            in_refs = [p.out_artefact_ref for p in parent_nis if p.out_artefact_ref]
+            target_nd = self._node_by_id[to_id]
+            await dao.create_node_instance(
+                job_id=self.job.id, node_id=to_id, kind=target_nd["kind"],
+                in_artefact_refs=in_refs,
+                leaf_ref=target_nd.get("leaf_config", {}).get("leaf_ref"),
+                leaf_action=target_nd.get("leaf_config", {}).get("action"),
+                status="pending",
+            )
+
+    async def _maybe_retry(self, ni, nd: dict, policy: dict) -> None:
+        """循环重试(④A): 新建 NodeInstance, attempt++/iteration++.
+        fallback: 切换 leaf_ref 到备用. 达上限→abort Job."""
+        max_iter = policy.get("max_iter", nd.get("retry", 3))
+        next_attempt = (ni.attempt or 0) + 1
+        if next_attempt > max_iter:
+            await dao.finish_job(self.job.id, "failed",
+                                 error=f"{ni.node_id} 重试达上限 {max_iter}")
+            return
+        # fallback: 换 leaf
+        leaf_ref = ni.leaf_ref
+        leaf_action = ni.leaf_action
+        if policy.get("type") == "fallback" and policy.get("to"):
+            leaf_ref = policy["to"]
+        await dao.create_node_instance(
+            job_id=self.job.id, node_id=ni.node_id, kind=nd["kind"],
+            attempt=next_attempt, iteration=next_attempt,
+            parent_node_instance_id=ni.id,
+            in_artefact_refs=ni.in_artefact_refs,
+            leaf_ref=leaf_ref, leaf_action=leaf_action,
+            status="pending",
+        )
+
+    # ---- 4. 终态判定 ----
+
+    async def _finalize(self) -> None:
+        all_nodes = await dao.get_nodes_for_job(self.job.id)
+        job = await dao.get_job(self.job.id)
+        if job and job.status in ("failed", "cancelled"):
+            return  # 已被标终态
+        if any(n.status == "blocked" for n in all_nodes):
+            return  # 等审批, 不标 succeeded
+        if any(n.status == "failed" for n in all_nodes):
+            await dao.finish_job(self.job.id, "failed", error="节点失败")
+            return
+        # 没有失败/blocked, 且所有该跑的都跑完 → succeeded
+        await dao.finish_job(self.job.id, "succeeded")
+
+    def _terminal_span_status(self) -> str:
+        return "ok"  # failed 路径已单独 close; 走到这里多为 succeeded/blocked
+
+
+class _JobCancelled(Exception):
+    pass
+
+
+# ---- 条件求值(M1 极简: 形如 "node_id == 'sync'" 不支持; 用 dict 匹配简化) ----
+
+def _eval_condition(cond: str, ctx: dict[str, Any]) -> bool:
+    """M1 条件求值占位:支持 '<key> == <value>' 简单形式. 复杂条件 M2 接 policy_service.get_nested_value."""
+    import re
+    m = re.match(r"\s*(\w+)\s*==\s*'([^']*)'\s*", cond)
+    if m:
+        return str(ctx.get(m.group(1))) == m.group(2)
+    m2 = re.match(r"\s*(\w+)\s*==\s*([^\s]+)\s*", cond)
+    if m2:
+        return str(ctx.get(m2.group(1))) == m2.group(2)
+    # 无法解析的默认放行(避免卡死; M2 改接 JSON 条件引擎)
+    log.warning("无法解析条件 '{}', 默认放行", cond)
+    return True
+
+
+__all__ = ["WorkflowRunner"]

@@ -1,0 +1,248 @@
+"""Database models backed by peewee-async (沿用 ir-ops 同构风格).
+
+M1 表定义详见 docs/m1-ddl.md。ops 库 7 表 + guardrail 库 leaf_registration。
+Auth/Logs 库沿用 ir-ops 模型,本文件仅给出 ops/guardrail M1 所需。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from peewee import (
+    AutoField,
+    BooleanField,
+    CharField,
+    DateTimeField,
+    IntegerField,
+    SmallIntegerField,
+    TextField,
+)
+from peewee_async import AioModel
+from playhouse.postgres_ext import BinaryJSONField
+
+from peewee import DatabaseProxy  # noqa: E402
+
+# ---- Database proxies (沿用 ir-ops 多库代理模式) ----
+ops_database_proxy = DatabaseProxy()
+guardrail_database_proxy = DatabaseProxy()
+auth_database_proxy = DatabaseProxy()
+logs_database_proxy = DatabaseProxy()
+
+
+# ==================== Base models ====================
+
+class OpsBaseModel(AioModel):
+    """ops 库基础模型:自带时间戳(照搬 ir-ops GuardrailBaseModel 风格)."""
+
+    created_at = DateTimeField(default=datetime.now(timezone.utc))
+    updated_at = DateTimeField(default=datetime.now(timezone.utc))
+
+    def save(self, *args, **kwargs):  # type: ignore[override]
+        self.updated_at = datetime.now(timezone.utc)
+        return super().save(*args, **kwargs)
+
+    class Meta:
+        database = ops_database_proxy
+
+
+class GuardrailBaseModel(AioModel):
+    """guardrail 库基础模型(沿用 ir-ops)."""
+
+    created_at = DateTimeField(default=datetime.now(timezone.utc))
+    updated_at = DateTimeField(default=datetime.now(timezone.utc))
+
+    def save(self, *args, **kwargs):  # type: ignore[override]
+        self.updated_at = datetime.now(timezone.utc)
+        return super().save(*args, **kwargs)
+
+    class Meta:
+        database = guardrail_database_proxy
+
+
+# ==================== ops 库:配置面 ====================
+
+class WorkflowTemplate(OpsBaseModel):
+    """工作流模板(F0.1 主轴二 配置面). 节点/边用 JSONB 声明式定义."""
+
+    code = CharField(max_length=64, primary_key=True)
+    business = CharField(max_length=32)
+    version = IntegerField()
+    nodes = BinaryJSONField()  # [{node_id, kind, leaf_config, retry, timeout_ms, failure_policy, gate?}]
+    edges = BinaryJSONField()  # [{from, to, type, condition?, max_iter?}]
+    is_active = BooleanField(default=True)
+    created_by = CharField(max_length=100)
+
+    class Meta:
+        table_name = "workflow_template"
+        indexes = ((("business", "is_active"), False),)
+
+
+class Trigger(OpsBaseModel):
+    """触发器(F0.3 主轴三). webhook/cron/manual 统一表达."""
+
+    id = CharField(max_length=64, primary_key=True)
+    code = CharField(max_length=64, unique=True)
+    type = CharField(max_length=16)  # webhook/cron/manual
+    template_code = CharField(max_length=64)
+    config = BinaryJSONField()
+    is_active = BooleanField(default=True)
+
+    class Meta:
+        table_name = "trigger"
+        indexes = ((("type", "is_active"), False),)
+
+
+# ==================== ops 库:运行时面 ====================
+
+class Job(OpsBaseModel):
+    """作业(F0.1 主轴一). 一个履约单 = 一个 Job, 状态机总账."""
+
+    id = CharField(max_length=64, primary_key=True)
+    run_id = CharField(max_length=64, unique=True)
+    business = CharField(max_length=32)
+    template_code = CharField(max_length=64)
+    template_version = IntegerField()
+    status = CharField(max_length=16)  # queued/running/succeeded/failed/cancelled/timeout
+    priority = SmallIntegerField(default=100)
+    trigger_source = CharField(max_length=16)  # manual/webhook/cron
+    trigger_ref = CharField(max_length=128, null=True)  # event_id
+    idempotency_key = CharField(max_length=128, null=True, unique=True)  # F1.2 幂等
+    current_node_instance_id = CharField(max_length=64, null=True)  # 检查点
+    input_artefact_ref = CharField(max_length=64, null=True)
+    started_at = DateTimeField(null=True)
+    finished_at = DateTimeField(null=True)
+    error = TextField(null=True)
+    extra = BinaryJSONField(null=True)
+
+    class Meta:
+        table_name = "job"
+        indexes = (
+            (("status", "priority"), False),
+            (("business", "status"), False),
+        )
+
+
+class NodeInstance(OpsBaseModel):
+    """节点执行实例(F0.1 主轴二 运行时). 每步执行档案."""
+
+    id = CharField(max_length=64, primary_key=True)
+    job_id = CharField(max_length=64)
+    node_id = CharField(max_length=64)
+    kind = CharField(max_length=32)
+    status = CharField(max_length=16)  # pending/running/succeeded/failed/skipped/blocked
+    attempt = SmallIntegerField(default=0)
+    parent_node_instance_id = CharField(max_length=64, null=True)  # DAG 父(join)
+    in_artefact_refs = BinaryJSONField(null=True)  # 输入 artefact ref 数组
+    out_artefact_ref = CharField(max_length=64, null=True)
+    leaf_ref = CharField(max_length=64, null=True)
+    leaf_action = CharField(max_length=64, null=True)
+    started_at = DateTimeField(null=True)
+    finished_at = DateTimeField(null=True)
+    duration_ms = IntegerField(null=True)
+    error = TextField(null=True)
+    checkpoint_data = BinaryJSONField(null=True)  # 检查点中间态
+    iteration = SmallIntegerField(null=True)  # 循环轮次
+
+    class Meta:
+        table_name = "node_instance"
+        indexes = (
+            (("job_id",), False),
+            (("job_id", "status"), False),
+        )
+
+
+class Artefact(OpsBaseModel):
+    """artefact store(F0.5). 节点间持久化交接产出."""
+
+    ref = CharField(max_length=64, primary_key=True)
+    job_id = CharField(max_length=64)
+    node_instance_id = CharField(max_length=64)
+    node_id = CharField(max_length=64)
+    kind = CharField(max_length=32)
+    storage = CharField(max_length=16)  # inline/blob_url
+    payload = BinaryJSONField(null=True)
+    url = CharField(max_length=512, null=True)
+    content_type = CharField(max_length=64, null=True)
+
+    class Meta:
+        table_name = "artefact"
+        indexes = ((("job_id",), False),)
+
+
+class Span(OpsBaseModel):
+    """执行轨迹(G3, 对标 ir-ops PDFlowLog). 每作业一棵 span 树."""
+
+    id = CharField(max_length=64, primary_key=True)
+    run_id = CharField(max_length=64)
+    parent_span_id = CharField(max_length=64, null=True)
+    node_instance_id = CharField(max_length=64, null=True)
+    kind = CharField(max_length=16)  # middleware/node/leaf/guard/wait
+    name = CharField(max_length=64)
+    status = CharField(max_length=16)  # ok/err/blocked/timeout
+    started_at = DateTimeField()
+    finished_at = DateTimeField(null=True)
+    duration_ms = IntegerField(null=True)
+    node_snapshot = BinaryJSONField(null=True)
+    iteration = SmallIntegerField(null=True)
+    error = TextField(null=True)
+
+    class Meta:
+        table_name = "span"
+        indexes = (
+            (("run_id",), False),
+            (("run_id", "parent_span_id"), False),
+        )
+
+
+class SchemaVersion(AioModel):
+    """迁移版本账本(给 migrate_runner 用, 与业务无关)."""
+
+    version = IntegerField(primary_key=True)
+    name = CharField(max_length=200)
+    applied_at = DateTimeField(default=datetime.now(timezone.utc))
+
+    class Meta:
+        database = ops_database_proxy
+        table_name = "schema_version"
+
+
+# ==================== guardrail 库:叶子治理 ====================
+
+class LeafRegistration(GuardrailBaseModel):
+    """叶子注册(F0.6/G2). 外部 API 通讯录 + 熔断状态."""
+
+    id = AutoField()
+    code = CharField(max_length=64, unique=True)
+    kind = CharField(max_length=16)  # platform/logistics/imagegen/llm
+    base_url = CharField(max_length=200)
+    auth_config = BinaryJSONField(null=True)  # {api_key_env, hmac_secret_env}
+    enabled = BooleanField(default=True)
+    circuit_state = CharField(max_length=16, default="closed")  # closed/open/half_open
+    circuit_opened_at = DateTimeField(null=True)
+    failure_count = IntegerField(default=0)
+    timeout_ms = IntegerField(default=30000)
+    retry = SmallIntegerField(default=0)
+    fallback_leaf_code = CharField(max_length=64, null=True)
+    meta = BinaryJSONField(null=True)
+
+    class Meta:
+        table_name = "leaf_registration"
+        indexes = ((("enabled",), False),)
+
+
+__all__ = [
+    "ops_database_proxy",
+    "guardrail_database_proxy",
+    "auth_database_proxy",
+    "logs_database_proxy",
+    "OpsBaseModel",
+    "GuardrailBaseModel",
+    "WorkflowTemplate",
+    "Trigger",
+    "Job",
+    "NodeInstance",
+    "Artefact",
+    "Span",
+    "SchemaVersion",
+    "LeafRegistration",
+]
