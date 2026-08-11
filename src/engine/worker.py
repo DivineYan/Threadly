@@ -19,6 +19,7 @@ from loguru import logger as log
 from src.config import get_settings
 from src.database import init_database, close_database
 import src.fulfillment  # noqa: F401  触发节点 handler 注册
+import src.imagegen  # noqa: F401
 from src.engine.job_manager import JobManager
 
 

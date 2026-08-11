@@ -32,6 +32,7 @@ class NodeContext:
     in_artefacts: list[dict[str, Any]] = field(default_factory=list)
     leaf_config: dict[str, Any] = field(default_factory=dict)
     checkpoint_data: dict[str, Any] = field(default_factory=dict)
+    prompt_variant: Optional[dict[str, Any]] = None  # M2 灰度路由选中的 variant(from Job.extra)
 
 
 @dataclass

@@ -17,8 +17,9 @@ from loguru import logger as log
 
 from src.config import get_settings
 from src.database import close_database, init_database
-from src.database.models import LeafRegistration, WorkflowTemplate
+from src.database.models import LeafRegistration, Prompt, PromptVariant, SensitiveKeyword, WorkflowTemplate
 from src.fulfillment.templates import FULFILLMENT_V1
+from src.imagegen.templates import IMAGE_GEN_V1
 
 
 async def seed_template() -> None:
@@ -46,6 +47,7 @@ LEAVES = [
     {"code": "logistics_4px", "kind": "logistics", "base_url": "http://localhost:9", "timeout_ms": 30000, "retry": 0,
      "fallback_leaf_code": "logistics_yunexpress"},
     {"code": "logistics_yunexpress", "kind": "logistics", "base_url": "http://localhost:9", "timeout_ms": 30000, "retry": 0},
+    {"code": "imagegen_mock", "kind": "imagegen", "base_url": "http://localhost:9", "timeout_ms": 60000, "retry": 0},
 ]
 
 
@@ -64,12 +66,62 @@ async def seed_leaves() -> None:
         log.info("叶子 {} 已注册", lf["code"])
 
 
+async def seed_imagegen() -> None:
+    """灌生图模板 + prompt v1(full)+v2(canary 5%) + 基础敏感词."""
+    # 生图模板
+    existing = await WorkflowTemplate.aio_get_or_none(WorkflowTemplate.code == IMAGE_GEN_V1["code"])
+    if existing is None:
+        await WorkflowTemplate.aio_create(
+            code=IMAGE_GEN_V1["code"], business=IMAGE_GEN_V1["business"],
+            version=IMAGE_GEN_V1["version"], nodes=IMAGE_GEN_V1["nodes"],
+            edges=IMAGE_GEN_V1["edges"], is_active=True, created_by="system",
+        )
+        log.info("生图模板 {} 已灌入", IMAGE_GEN_V1["code"])
+
+    # prompt: 正向 product_image_main, v1 full + v2 canary 5%
+    prompt = await Prompt.aio_get_or_none(Prompt.code == "product_image_main")
+    if prompt is None:
+        prompt = await Prompt.aio_create(
+            id="pmt_img_main_1", code="product_image_main", name="商品主图正向",
+            kind="image_positive", created_by="system", country="US", is_active=True,
+        )
+    v1 = await PromptVariant.aio_get_or_none(PromptVariant.prompt_id == prompt.id, PromptVariant.version == "v1")
+    if v1 is None:
+        v1 = await PromptVariant.aio_create(
+            id="pv_img_v1", prompt_id=prompt.id, version="v1",
+            body="product photo of {product_name}, {category} category, clean background, studio lighting, commercial",
+            description="初版全量", rollout_status="full", rollout_percent=100,
+        )
+        await Prompt.update(current_variant_id=v1.id).where(Prompt.id == prompt.id).aio_execute()
+        log.info("prompt v1(full) 已灌入")
+    v2 = await PromptVariant.aio_get_or_none(PromptVariant.prompt_id == prompt.id, PromptVariant.version == "v2")
+    if v2 is None:
+        await PromptVariant.aio_create(
+            id="pv_img_v2", prompt_id=prompt.id, version="v2",
+            body="premium product photo of {product_name}, {category}, soft shadow, 4K detail, lifestyle setting",
+            description="灰度版: 更精细描述", rollout_status="canary", rollout_percent=5,
+        )
+        log.info("prompt v2(canary 5%) 已灌入")
+
+    # 基础敏感词(验合规拦截)
+    kws = [("AirPods", "brand_unauthorized", 2), ("治愈", "medical_claim", 2),
+           ("最佳", "ad_law", 2), ("sexy", "inappropriate", 2)]
+    for word, cat, lvl in kws:
+        exists = await SensitiveKeyword.aio_get_or_none(SensitiveKeyword.word == word)
+        if exists is None:
+            await SensitiveKeyword.aio_create(
+                word=word, word_normalized=word.lower(), category=cat, level=lvl, is_active=True,
+            )
+    log.info("基础敏感词已灌入")
+
+
 async def main() -> None:
     settings = get_settings()
     init_database(settings)
     await seed_template()
     await seed_leaves()
-    log.info("M1 初始化完成. base_url 用 localhost:9(故意不通, 触发熔断/重试用)")
+    await seed_imagegen()
+    log.info("M2 初始化完成. LEAF_MOCK=true 跑成功路径, false 跑熔断.")
     await close_database()
 
 

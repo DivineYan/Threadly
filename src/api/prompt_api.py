@@ -1,0 +1,162 @@
+"""Prompt API: 版本管理 + 灰度状态 + 回滚 + 对照(F2.2/F2.3/F2.6/F2.7)."""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from src.services import prompt_service as ps
+
+router = APIRouter(prefix="/api/v1/prompts", tags=["Prompt"])
+
+
+class PromptCreate(BaseModel):
+    code: str
+    name: str
+    kind: str  # image_positive/image_negative
+    created_by: str = "ops"
+    geo: Optional[str] = None
+    country: Optional[str] = None
+    product_type: Optional[str] = None
+
+
+class VariantCreate(BaseModel):
+    version: str
+    body: str
+    description: Optional[str] = None
+
+
+class RolloutReq(BaseModel):
+    status: str  # canary/full/retired/draft
+    percent: Optional[int] = Field(None, ge=0, le=100)
+
+
+class FeedbackReq(BaseModel):
+    variant_id: str
+    job_id: Optional[str] = None
+    metrics: dict[str, Any]  # {orders, likes, ctr, returns}
+
+
+def _prompt_dict(p) -> dict:
+    return {"id": p.id, "code": p.code, "name": p.name, "kind": p.kind,
+            "current_variant_id": p.current_variant_id,
+            "geo": p.geo, "country": p.country, "is_active": p.is_active}
+
+
+def _variant_dict(v) -> dict:
+    return {"id": v.id, "prompt_id": v.prompt_id, "version": v.version,
+            "body": v.body, "description": v.description,
+            "rollout_status": v.rollout_status, "rollout_percent": v.rollout_percent,
+            "metrics": v.metrics}
+
+
+# ---- Prompt CRUD ----
+
+@router.post("")
+async def create_prompt(req: PromptCreate) -> dict:
+    existing = await ps.get_prompt(req.code)
+    if existing is not None:
+        raise HTTPException(409, "prompt code 已存在")
+    p = await ps.create_prompt(req.code, req.name, req.kind, req.created_by,
+                               geo=req.geo, country=req.country, product_type=req.product_type)
+    return {"prompt": _prompt_dict(p)}
+
+
+@router.get("")
+async def list_prompts(kind: Optional[str] = None) -> dict:
+    rows = await ps.list_prompts(kind=kind)
+    return {"prompts": [_prompt_dict(p) for p in rows]}
+
+
+@router.get("/{code}")
+async def get_prompt(code: str) -> dict:
+    p = await ps.get_prompt(code)
+    if p is None:
+        raise HTTPException(404, "prompt 不存在")
+    variants = await ps.list_variants(p.id)
+    return {"prompt": _prompt_dict(p), "variants": [_variant_dict(v) for v in variants]}
+
+
+# ---- Variant CRUD ----
+
+@router.post("/{code}/variants")
+async def create_variant(code: str, req: VariantCreate) -> dict:
+    p = await ps.get_prompt(code)
+    if p is None:
+        raise HTTPException(404, "prompt 不存在")
+    v = await ps.create_variant(p.id, req.version, req.body, description=req.description)
+    # 若该 prompt 还无 current/full variant, 首个直接设 draft(运营手动 rollout full)
+    return {"variant": _variant_dict(v)}
+
+
+@router.post("/{code}/variants/{variant_id}/rollout")
+async def rollout_variant(code: str, variant_id: str, req: RolloutReq) -> dict:
+    """改灰度状态. canary→小流量; full→全量(并设 current_variant_id); retired→下线.
+    full 时自动把旧 full 降为 retired(保证同时只有一个 full)."""
+    p = await ps.get_prompt(code)
+    if p is None:
+        raise HTTPException(404, "prompt 不存在")
+    v = await ps.get_variant(variant_id)
+    if v is None or v.prompt_id != p.id:
+        raise HTTPException(404, "variant 不存在")
+    if req.status == "canary" and req.percent is None:
+        raise HTTPException(400, "canary 需带 percent")
+    # full: 旧 full 降 retired, 新设 full, current 切新
+    if req.status == "full":
+        old_full = await ps.get_full_variant(p.id)
+        if old_full and old_full.id != variant_id:
+            await ps.update_variant_rollout(old_full.id, "retired")
+        await ps.update_variant_rollout(variant_id, "full", percent=100)
+        await ps.set_current_variant(code, variant_id)
+    elif req.status == "canary":
+        # 旧 canary 降 retired(同时只一个 canary)
+        old_canary = await ps.get_canary_variant(p.id)
+        if old_canary and old_canary.id != variant_id:
+            await ps.update_variant_rollout(old_canary.id, "retired")
+        await ps.update_variant_rollout(variant_id, "canary", percent=req.percent)
+    else:  # draft/retired
+        await ps.update_variant_rollout(variant_id, req.status)
+    v = await ps.get_variant(variant_id)
+    return {"variant": _variant_dict(v)}
+
+
+@router.post("/{code}/rollback")
+async def rollback_prompt(code: str) -> dict:
+    """秒级回滚: canary→retired, current 切回上个 full."""
+    try:
+        res = await ps.rollback(code)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    if not res["retired_variant"]:
+        raise HTTPException(400, "无 canary variant 可回滚")
+    return {"status": "rolled_back", **res}
+
+
+@router.get("/{code}/variants/compare")
+async def compare_variants(code: str) -> dict:
+    """灰度对照(F2.6): 各 variant metrics + Job 数(占位)."""
+    p = await ps.get_prompt(code)
+    if p is None:
+        raise HTTPException(404, "prompt 不存在")
+    variants = await ps.list_variants(p.id)
+    return {"variants": [
+        {"id": v.id, "version": v.version, "rollout_status": v.rollout_status,
+         "rollout_percent": v.rollout_percent, "metrics": v.metrics or {}}
+        for v in variants
+    ]}
+
+
+# ---- 反馈回流(F2.5 占位) ----
+
+@router.post("/{code}/feedback")
+async def record_feedback(code: str, req: FeedbackReq) -> dict:
+    p = await ps.get_prompt(code)
+    if p is None:
+        raise HTTPException(404, "prompt 不存在")
+    v = await ps.get_variant(req.variant_id)
+    if v is None or v.prompt_id != p.id:
+        raise HTTPException(404, "variant 不存在")
+    await ps.record_feedback(req.variant_id, req.metrics)
+    return {"status": "recorded"}

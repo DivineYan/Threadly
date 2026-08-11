@@ -124,12 +124,15 @@ class WorkflowRunner:
         in_refs = ni.in_artefact_refs or []
         in_artefacts = await dao.resolve_artefacts(list(in_refs))
         checkpoint = ni.checkpoint_data or {}
+        # M2: 从 Job.extra 取灰度路由绑定的 prompt_variant(中间件写入)
+        job_extra = self.job.extra or {}
+        prompt_variant = job_extra.get("prompt_variant") if isinstance(job_extra, dict) else None
         ctx = NodeContext(
             job_id=self.job.id, run_id=self.job.run_id,
             node_instance=ni, node_id=ni.node_id, kind=ni.kind,
             attempt=ni.attempt, iteration=ni.iteration,
             in_artefacts=in_artefacts, leaf_config=nd.get("leaf_config", {}),
-            checkpoint_data=checkpoint,
+            checkpoint_data=checkpoint, prompt_variant=prompt_variant,
         )
 
         node_span = await self.span_rec.open(

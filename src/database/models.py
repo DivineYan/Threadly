@@ -194,6 +194,48 @@ class Span(OpsBaseModel):
         )
 
 
+class Prompt(OpsBaseModel):
+    """提示词主表(F2.2). 一个 code 对应一组 variant, 模板拼装(决策⑦B)."""
+
+    id = CharField(max_length=64, primary_key=True)
+    code = CharField(max_length=100, unique=True)  # 业务标识, 如 product_image_main
+    name = CharField(max_length=200)
+    kind = CharField(max_length=32)  # image_positive/image_negative/analysis_jiekou(M3)
+    current_variant_id = CharField(max_length=64, null=True)  # 当前全量生效 variant
+    geo = CharField(max_length=20, null=True)  # 灰度维度: 市场
+    country = CharField(max_length=20, null=True)
+    product_type = CharField(max_length=50, null=True)
+    is_active = BooleanField(default=True)
+    created_by = CharField(max_length=100)
+
+    class Meta:
+        table_name = "prompt"
+        indexes = ((("code", "is_active"), False),)
+
+
+class PromptVariant(OpsBaseModel):
+    """提示词变体(F2.2 + F2.3 灰度). body 是带 {变量} 占位的模板(决策⑦B).
+    rollout_status 灰度状态机; rollout_percent 流量比例(0-100)."""
+
+    id = CharField(max_length=64, primary_key=True)
+    prompt_id = CharField(max_length=64)
+    version = CharField(max_length=100)  # v1/v2/...
+    body = TextField()  # 模板, 含 {product_name}/{category}/{country} 等占位
+    description = TextField(null=True)  # 修改记录
+    # 灰度元数据(M2 新增)
+    rollout_status = CharField(max_length=16, default="draft")  # draft/canary/full/retired
+    rollout_percent = IntegerField(default=0)  # 0-100, canary 时生效
+    metrics = BinaryJSONField(null=True)  # 反馈对照指标占位(M2.5): {orders, likes, ctr, returns}
+
+    class Meta:
+        table_name = "prompt_variant"
+        indexes = (
+            (("prompt_id",), False),
+            (("rollout_status",), False),
+            (("prompt_id", "version"), True),  # 同 prompt 下 version 唯一
+        )
+
+
 class SchemaVersion(AioModel):
     """迁移版本账本(给 migrate_runner 用, 与业务无关)."""
 
@@ -230,6 +272,34 @@ class LeafRegistration(GuardrailBaseModel):
         indexes = ((("enabled",), False),)
 
 
+class SensitiveKeyword(GuardrailBaseModel):
+    """敏感词表(F2.4 合规审核). 命中即 blocked(决策⑥不分级)."""
+
+    id = AutoField()
+    word = CharField(max_length=255, unique=True)
+    word_normalized = CharField(max_length=255, index=True)  # 小写归一, 匹配用
+    category = CharField(max_length=100)  # brand_unauthorized/medical_claim/ad_law/inappropriate
+    level = SmallIntegerField(default=2)  # M2 不分级(⑥), 全 blocked; 留字段供后期
+    is_active = BooleanField(default=True)
+
+    class Meta:
+        table_name = "sensitive_keywords"
+
+
+class SensitiveRegexRule(GuardrailBaseModel):
+    """正则敏感规则表(F2.4 合规审核). 命中即 blocked."""
+
+    id = AutoField()
+    rule_name = CharField(max_length=255, unique=True)
+    pattern = TextField()
+    category = CharField(max_length=100)
+    level = SmallIntegerField(default=2)
+    is_active = BooleanField(default=True)
+
+    class Meta:
+        table_name = "sensitive_regex_rules"
+
+
 __all__ = [
     "ops_database_proxy",
     "guardrail_database_proxy",
@@ -243,6 +313,10 @@ __all__ = [
     "NodeInstance",
     "Artefact",
     "Span",
+    "Prompt",
+    "PromptVariant",
     "SchemaVersion",
     "LeafRegistration",
+    "SensitiveKeyword",
+    "SensitiveRegexRule",
 ]

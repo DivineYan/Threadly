@@ -44,6 +44,9 @@ class PipelineContext:
     template_version: Optional[int] = None
     input_payload: dict[str, Any] = field(default_factory=dict)
     priority: int = 100
+    job_id: str = ""  # 入队前生成, 供 prompt 路由分桶用
+    prompt_code: Optional[str] = None  # 模板声明的 prompt code(灰度路由用)
+    prompt_variant: Optional[dict[str, Any]] = None  # 路由选中的 variant
     existing_job_id: Optional[str] = None  # 幂等命中时填
     resolved_job: Optional[Any] = None  # EnqueueJob 填
 
@@ -104,21 +107,40 @@ async def mw_input_guard(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]
 
 
 async def mw_template_resolve(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]]) -> None:
-    """加载模板 + 绑定版本快照到 ctx(配置一致性: 在途 Job 不受模板改动影响)."""
+    """加载模板 + 绑定版本快照 + 提取 prompt_code(M2 灰度用)."""
     tpl = await dao.get_active_template(ctx.template_code)
     if tpl is None:
         raise AbortPipeline(f"模板 {ctx.template_code} 不存在", code="template_not_found", status=404)
     ctx.template_version = tpl.version
     ctx.business = tpl.business
+    # 从模板节点配置提取 prompt_code(任意节点 leaf_config.prompt_code 声明)
+    for node in tpl.nodes or []:
+        pc = (node.get("leaf_config") or {}).get("prompt_code")
+        if pc:
+            ctx.prompt_code = pc
+            break
+    # 预生成 job_id 供灰度分桶
+    if not ctx.job_id:
+        ctx.job_id = generate_id("job_")
+    await nxt()
+
+
+async def mw_prompt_resolve(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]]) -> None:
+    """灰度路由(决策②): 按 rollout_percent 哈希分桶选 variant, 绑定到 ctx.
+    只有生图类模板(ctx.prompt_code 非空)才路由; 履约模板无 prompt_code 直放过."""
+    if ctx.prompt_code:
+        from src.engine.prompt_router import resolve_variant
+        ctx.prompt_variant = await resolve_variant(ctx.prompt_code, ctx.job_id)
+        # variant 为 None(prompt 未配 full) → 不阻断, 节点 handler 内降级处理
     await nxt()
 
 
 async def mw_enqueue_job(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]]) -> None:
-    """建 Job 入队(写首条 input artefact + 建 Job)."""
-    await nxt()  # 洋葱后置(此处分发后无后置, 但保持协议)
+    """建 Job 入队(写首条 input artefact + 建 Job, extra 带 prompt_variant)."""
+    await nxt()
     if ctx.existing_job_id or ctx.resolved_job:
         return  # 幂等短路过的, 不重复建
-    job_id = generate_id("job_")
+    job_id = ctx.job_id or generate_id("job_")
     run_id = generate_trace_id()
     input_ref: Optional[str] = None
     if ctx.input_payload:
@@ -126,12 +148,16 @@ async def mw_enqueue_job(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]
             job_id=job_id, node_instance_id="", node_id="__input__",
             kind="input", payload=ctx.input_payload,
         )
+    extra: Optional[dict[str, Any]] = None
+    if ctx.prompt_variant:
+        extra = {"prompt_variant": ctx.prompt_variant}
     job = await Job_create(
         id=job_id, run_id=run_id, business=ctx.business,
         template_code=ctx.template_code, template_version=ctx.template_version or 0,
         status="queued", priority=ctx.priority,
         trigger_source=ctx.trigger_source, trigger_ref=ctx.trigger_ref,
         idempotency_key=ctx.idempotency_key, input_artefact_ref=input_ref,
+        extra=extra,
     )
     ctx.resolved_job = job
 
@@ -143,13 +169,14 @@ async def Job_create(**fields):
 
 
 def build_default_pipeline() -> Pipeline:
-    """M1 默认管道(顺序固定). M2 可改配置驱动装配."""
+    """M1+M2 默认管道. mw_prompt_resolve 仅对有 prompt_code 的模板生效."""
     return Pipeline([
         mw_auth,
         mw_rate_limit,
         mw_idempotency,
         mw_input_guard,
         mw_template_resolve,
+        mw_prompt_resolve,
         mw_enqueue_job,
     ])
 

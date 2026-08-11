@@ -118,8 +118,14 @@ def _mock_response(
     idem_key: Optional[str],
 ) -> dict[str, Any]:
     """LEAF_MOCK=true 时按 action 返回假数据, 供联调跑通成功路径.
-    物流(*/create_waybill) → 运单号; 平台(update_tracking) → ok; get_order → 订单; lock → 库存锁.
-    运单号由 idem_key 派生, 同一幂等键同一运单(验幂等)."""
+    物流(*/create_waybill) → 运单号; 平台(update_tracking) → ok; get_order → 订单; lock → 库存锁;
+    生图(generate/imagegen) → 假图 URL(同 idem_key 同图, 验幂等)."""
+    if action == "generate" or leaf_code.startswith("imagegen"):
+        # 用 idem_key 的 hash 派生 seed(避免含冒号导致 int 解析失败)
+        import hashlib
+        h = hashlib.sha256((idem_key or "0").encode()).hexdigest()
+        seed = int(h[:6], 16) % 1000
+        return {"image_url": f"mock://image/{h[:8]}", "seed": seed, "request_id": idem_key}
     if action == "create_waybill" or leaf_code.startswith("logistics"):
         # 运单号 = idem_key 末 8 位, 保证同节点同重试返回同一运单(幂等)
         wb = (idem_key or "mock")[-8:]
