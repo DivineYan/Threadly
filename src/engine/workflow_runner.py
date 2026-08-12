@@ -127,12 +127,14 @@ class WorkflowRunner:
         # M2: 从 Job.extra 取灰度路由绑定的 prompt_variant(中间件写入)
         job_extra = self.job.extra or {}
         prompt_variant = job_extra.get("prompt_variant") if isinstance(job_extra, dict) else None
+        prompt_variant_shadow = job_extra.get("prompt_variant_shadow") if isinstance(job_extra, dict) else None
         ctx = NodeContext(
             job_id=self.job.id, run_id=self.job.run_id,
             node_instance=ni, node_id=ni.node_id, kind=ni.kind,
             attempt=ni.attempt, iteration=ni.iteration,
             in_artefacts=in_artefacts, leaf_config=nd.get("leaf_config", {}),
             checkpoint_data=checkpoint, prompt_variant=prompt_variant,
+            prompt_variant_shadow=prompt_variant_shadow,
         )
 
         node_span = await self.span_rec.open(

@@ -33,6 +33,7 @@ class NodeContext:
     leaf_config: dict[str, Any] = field(default_factory=dict)
     checkpoint_data: dict[str, Any] = field(default_factory=dict)
     prompt_variant: Optional[dict[str, Any]] = None  # M2 灰度路由选中的 variant(from Job.extra)
+    prompt_variant_shadow: Optional[dict[str, Any]] = None  # D 影子 variant(若有)
 
 
 @dataclass

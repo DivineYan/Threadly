@@ -46,7 +46,8 @@ class PipelineContext:
     priority: int = 100
     job_id: str = ""  # 入队前生成, 供 prompt 路由分桶用
     prompt_code: Optional[str] = None  # 模板声明的 prompt code(灰度路由用)
-    prompt_variant: Optional[dict[str, Any]] = None  # 路由选中的 variant
+    prompt_variant: Optional[dict[str, Any]] = None  # 路由选中的 main variant
+    prompt_variant_shadow: Optional[dict[str, Any]] = None  # D 影子 variant(若有)
     existing_job_id: Optional[str] = None  # 幂等命中时填
     resolved_job: Optional[Any] = None  # EnqueueJob 填
 
@@ -129,8 +130,9 @@ async def mw_prompt_resolve(ctx: PipelineContext, nxt: Callable[[], Awaitable[No
     """灰度路由(决策②): 按 rollout_percent 哈希分桶选 variant, 绑定到 ctx.
     只有生图类模板(ctx.prompt_code 非空)才路由; 履约模板无 prompt_code 直放过."""
     if ctx.prompt_code:
-        from src.engine.prompt_router import resolve_variant
+        from src.engine.prompt_router import resolve_variant, get_shadow_variant
         ctx.prompt_variant = await resolve_variant(ctx.prompt_code, ctx.job_id)
+        ctx.prompt_variant_shadow = await get_shadow_variant(ctx.prompt_code)
         # variant 为 None(prompt 未配 full) → 不阻断, 节点 handler 内降级处理
     await nxt()
 
@@ -151,6 +153,8 @@ async def mw_enqueue_job(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]
     extra: Optional[dict[str, Any]] = None
     if ctx.prompt_variant:
         extra = {"prompt_variant": ctx.prompt_variant}
+        if ctx.prompt_variant_shadow:
+            extra["prompt_variant_shadow"] = ctx.prompt_variant_shadow
     job = await Job_create(
         id=job_id, run_id=run_id, business=ctx.business,
         template_code=ctx.template_code, template_version=ctx.template_version or 0,

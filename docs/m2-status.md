@@ -57,7 +57,7 @@
 | 4 | 合规审核拦截 | ✅ 通过 | product_name="AirPods Pro Case" → compliance blocked, 命中 brand_unauthorized, Job 挂 running |
 | 5 | 秒级回滚 | ✅ 通过 | v2 canary 30% 分流(20单 ~6 v2) → rollback → v2 retired; 回滚后 15 新单全 v1 |
 | 6 | 反馈对照 | ✅(框架) | feedback/compare 接口通; 无真数据 |
-| 7 | 影子模式 | ⏳ 接口预埋 | 未实现旁路跑 |
+| 7 | 影子模式 | ✅ 通过 | v2 标 shadow → 影子旁路节点并行跑(generate_image_shadow+compliance_review_shadow), 产 shadow=True artefact, 不接 publish 不发布; 无 shadow variant 时影子节点 skipped |
 | 8 | 生图熔断 | ✅(复用 M1) | LeafClient+熔断器复用; LEAF_MOCK=false 验故障 |
 
 ### 实测命令(可复现)
@@ -87,7 +87,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/prompts/product_image_main/rollback
 | A | ~~publish 拿不到图~~ | ✅ 已查明非竞态: 开发期改代码+重启致 NodeInstance 残留; 干净复现 10/10 succeeded | 无, 代码是对的 |
 | B | 合规拦截实测 | ✅ 通过 | AirPods 命中 blocked |
 | C | 回滚实测 | ✅ 通过 | canary 30%→rollback→v2 retired, 新单全 v1 |
-| D | 影子模式 | 接口预埋未实现 | F2.8 未完 |
+| D | 影子模式 | ✅ 通过(b2) | DAG 旁路分支, 6节点全跑, shadow artefact 不发布 |
 | E | 合规循环回 generate | M2 简化为 abort, 未做"不合规换seed重试" | F2.1 循环未完 |
 
 ---

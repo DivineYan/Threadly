@@ -102,6 +102,7 @@ class ComplianceReviewHandler(NodeHandler):
                 node_snapshot={"hits": hits, "prompt_len": len(prompt_actual)},
             )
         # 透传 generate 产的 image artefact 给下游 publish(合规不产新 artefact, 只放行)
+        # 保留 shadow 标记(payload.shadow), 让 publish 跳过影子图不发布
         image_art = None
         for art in ctx.in_artefacts:
             if art.get("kind") == "image":
@@ -112,7 +113,8 @@ class ComplianceReviewHandler(NodeHandler):
             out_artefact_kind="image" if image_art else None,
             out_artefact_url=image_art.get("url") if image_art else None,
             out_artefact_payload=image_art.get("payload") if image_art else None,
-            node_snapshot={"checked_len": len(prompt_actual), "hits": 0, "passthrough": bool(image_art)},
+            node_snapshot={"checked_len": len(prompt_actual), "hits": 0, "passthrough": bool(image_art),
+                          "shadow": bool(image_art and (image_art.get("payload") or {}).get("shadow"))},
         )
 
 
@@ -127,21 +129,34 @@ class GenerateImageHandler(NodeHandler):
     async def run(self, ctx: NodeContext) -> NodeResult:
         # 幂等: 已生成
         if ctx.checkpoint_data.get("image_url"):
+            is_shadow = ctx.checkpoint_data.get("shadow", False)
             return NodeResult(
                 status="succeeded",
                 out_artefact_kind="image",
                 out_artefact_url=ctx.checkpoint_data["image_url"],
-                out_artefact_payload={"prompt_actual": ctx.checkpoint_data.get("prompt_actual", "")},
+                out_artefact_payload={"prompt_actual": ctx.checkpoint_data.get("prompt_actual", ""),
+                                      "variant_id": ctx.checkpoint_data.get("variant_id"),
+                                      "shadow": is_shadow},
                 checkpoint_data=ctx.checkpoint_data,
-                node_snapshot={"image_url": ctx.checkpoint_data["image_url"], "from_checkpoint": True},
+                node_snapshot={"image_url": ctx.checkpoint_data["image_url"], "from_checkpoint": True,
+                              "shadow": is_shadow},
             )
 
         if not ctx.prompt_variant:
             return NodeResult(status="failed", error="无 prompt variant 绑定(灰度路由未配)")
 
+        # D 影子模式: variant_role=shadow 时用 shadow variant, 无则 skipped(不跑影子)
+        variant_role = ctx.leaf_config.get("variant_role", "main")
+        if variant_role == "shadow":
+            if not ctx.prompt_variant_shadow:
+                return NodeResult(status="skipped", node_snapshot={"reason": "无 shadow variant, 影子节点跳过"})
+            variant = ctx.prompt_variant_shadow
+        else:
+            variant = ctx.prompt_variant
+
         # 拼装实际 prompt(决策⑦B)
         vars_ = _collect_template_vars(ctx)
-        prompt_actual = _render_template(ctx.prompt_variant["body"], vars_)
+        prompt_actual = _render_template(variant["body"], vars_)
 
         leaf_ref = ctx.leaf_config.get("leaf_ref") or "imagegen_mock"
         try:
@@ -154,16 +169,18 @@ class GenerateImageHandler(NodeHandler):
             return NodeResult(status="failed", error=str(e), checkpoint_data=ctx.checkpoint_data)
 
         image_url = resp.get("image_url", "mock://image/default")
+        is_shadow = variant_role == "shadow"
         ckpt = {**ctx.checkpoint_data, "image_url": image_url, "prompt_actual": prompt_actual,
-                "variant_id": ctx.prompt_variant["variant_id"]}
+                "variant_id": variant["variant_id"], "shadow": is_shadow}
         return NodeResult(
             status="succeeded",
             out_artefact_kind="image",
             out_artefact_url=image_url,
-            out_artefact_payload={"prompt_actual": prompt_actual, "variant_id": ctx.prompt_variant["variant_id"]},
+            out_artefact_payload={"prompt_actual": prompt_actual, "variant_id": variant["variant_id"],
+                                  "shadow": is_shadow},
             checkpoint_data=ckpt,
-            node_snapshot={"image_url": image_url, "variant_id": ctx.prompt_variant["variant_id"],
-                          "version": ctx.prompt_variant["version"]},
+            node_snapshot={"image_url": image_url, "variant_id": variant["variant_id"],
+                          "version": variant["version"], "shadow": is_shadow},
         )
 
 
@@ -179,12 +196,18 @@ class PublishHandler(NodeHandler):
                              checkpoint_data=ctx.checkpoint_data)
         # 找输入的 image artefact(URL)
         image_url = None
+        payload = None
         for art in ctx.in_artefacts:
             if art.get("kind") == "image":
                 image_url = art.get("url") or (art.get("payload") or {}).get("image_url")
+                payload = art.get("payload") or {}
                 break
         if not image_url:
             return NodeResult(status="failed", error="无图 URL 可发布")
+        # D 影子模式: shadow artefact 不发布(只离线记录)
+        if payload and payload.get("shadow"):
+            return NodeResult(status="skipped", node_snapshot={"reason": "影子图不发布, 离线记录用"},
+                             checkpoint_data={**ctx.checkpoint_data, "shadow_skipped": True})
         leaf_ref = ctx.leaf_config.get("leaf_ref", "shopify_api")
         try:
             await leaf_client.call(

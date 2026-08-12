@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 from typing import Optional
 
+from src.database.models import PromptVariant
 from src.services import prompt_service as ps
 
 
@@ -57,6 +58,26 @@ async def resolve_variant(
         "version": chosen.version,
         "body": chosen.body,
         "rollout_status": chosen.rollout_status,
+    }
+
+
+async def get_shadow_variant(prompt_code: str) -> Optional[dict]:
+    """取 rollout_status=shadow 的 variant(D 影子模式). 无则 None."""
+    prompt = await ps.get_prompt(prompt_code)
+    if prompt is None:
+        return None
+    q = PromptVariant.select().where(
+        (PromptVariant.prompt_id == prompt.id)
+        & (PromptVariant.rollout_status == "shadow")
+    )
+    rows = await q.aio_execute()
+    if not rows:
+        return None
+    v = rows[0]
+    return {
+        "prompt_id": prompt.id, "prompt_code": prompt.code,
+        "variant_id": v.id, "version": v.version, "body": v.body,
+        "rollout_status": "shadow",
     }
 
 
