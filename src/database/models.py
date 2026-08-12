@@ -236,6 +236,30 @@ class PromptVariant(OpsBaseModel):
         )
 
 
+class AnalysisResult(OpsBaseModel):
+    """分析结论表(M3, 决策③b). 血统三元组: 快照+口径+DAG."""
+
+    id = CharField(max_length=64, primary_key=True)
+    run_id = CharField(max_length=64, index=True)
+    snapshot_fingerprint = CharField(max_length=64, index=True)  # lineage 1: 数据快照
+    snapshot_at = DateTimeField(null=True)
+    prompt_variant_id = CharField(max_length=64, index=True)  # lineage 2: 口径 variant
+    prompt_version = CharField(max_length=100, null=True)
+    dag_template_code = CharField(max_length=64)  # lineage 3: DAG 模板
+    dag_version = IntegerField(null=True)
+    business = CharField(max_length=32, default="analysis")
+    result_type = CharField(max_length=32)  # attribution/trend/prediction
+    result = BinaryJSONField()  # {main_cause, breakdown, confidence, sample_count}
+    sample_count = IntegerField(default=0)
+
+    class Meta:
+        table_name = "analysis_result"
+        indexes = (
+            (("snapshot_fingerprint", "prompt_variant_id"), False),  # 对比查询主索引
+            (("business", "result_type"), False),
+        )
+
+
 class SchemaVersion(AioModel):
     """迁移版本账本(给 migrate_runner 用, 与业务无关)."""
 
@@ -315,6 +339,7 @@ __all__ = [
     "Span",
     "Prompt",
     "PromptVariant",
+    "AnalysisResult",
     "SchemaVersion",
     "LeafRegistration",
     "SensitiveKeyword",

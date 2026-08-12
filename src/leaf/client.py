@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from typing import Any, Optional
 
@@ -122,10 +123,28 @@ def _mock_response(
     生图(generate/imagegen) → 假图 URL(同 idem_key 同图, 验幂等)."""
     if action == "generate" or leaf_code.startswith("imagegen"):
         # 用 idem_key 的 hash 派生 seed(避免含冒号导致 int 解析失败)
-        import hashlib
         h = hashlib.sha256((idem_key or "0").encode()).hexdigest()
         seed = int(h[:6], 16) % 1000
         return {"image_url": f"mock://image/{h[:8]}", "seed": seed, "request_id": idem_key}
+    if action == "infer" or leaf_code.startswith("llm"):
+        # M3 mock LLM: 按 prompt + 文本简单归类, 返回假归因标签
+        # 真实接 LLM API 留后期; 这里据文本关键词给倾向性结论
+        texts = (payload or {}).get("texts", [])
+        prompt = (payload or {}).get("prompt", "")
+        cats = {"logistics": 0, "quality": 0, "price": 0, "service": 0}
+        for t in texts:
+            tl = (t or "").lower()
+            if any(k in tl for k in ["物流", "快递", "shipping", "delivery", "慢", "运"]):
+                cats["logistics"] += 1
+            elif any(k in tl for k in ["质量", "坏", "破", "quality", "broken", "defect"]):
+                cats["quality"] += 1
+            elif any(k in tl for k in ["贵", "价格", "price", "cost"]):
+                cats["price"] += 1
+            else:
+                cats["service"] += 1
+        main = max(cats, key=cats.get) if any(cats.values()) else "service"
+        return {"labels": cats, "main_cause": main, "sample_count": len(texts),
+                "prompt_hash": hashlib.sha256(prompt.encode()).hexdigest()[:8]}
     if action == "create_waybill" or leaf_code.startswith("logistics"):
         # 运单号 = idem_key 末 8 位, 保证同节点同重试返回同一运单(幂等)
         wb = (idem_key or "mock")[-8:]

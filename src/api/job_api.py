@@ -19,6 +19,7 @@ class JobCreateRequest(BaseModel):
     priority: int = 100
     trigger_source: str = "manual"
     idempotency_key: Optional[str] = None
+    prompt_variant_id: Optional[str] = None  # M3: 显式指定口径 variant(不走灰度分桶)
 
 
 def _job_to_dict(job: Any) -> dict[str, Any]:
@@ -49,6 +50,7 @@ async def create_job(req: JobCreateRequest) -> dict[str, Any]:
         template_code=req.template_code,
         input_payload=req.payload,
         priority=req.priority,
+        prompt_variant_id_explicit=req.prompt_variant_id,  # M3 显式指定(中间件优先用)
     )
     try:
         await build_default_pipeline().run(ctx)

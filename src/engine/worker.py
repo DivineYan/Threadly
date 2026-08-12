@@ -20,7 +20,9 @@ from src.config import get_settings
 from src.database import init_database, close_database
 import src.fulfillment  # noqa: F401  触发节点 handler 注册
 import src.imagegen  # noqa: F401
+import src.analysis  # noqa: F401
 from src.engine.job_manager import JobManager
+from src.engine.scheduler.base import DbPollScheduler
 
 
 async def main() -> None:
@@ -30,6 +32,9 @@ async def main() -> None:
 
     mgr = JobManager(settings.engine)
     await mgr.start()
+    # M3: DbPollScheduler(cron 触发, 补 M1 第 8 项)
+    sched = DbPollScheduler(poll_interval=settings.engine.queue_poll_interval_seconds)
+    await sched.start()
     log.info("Worker ready, Ctrl+C 退出")
 
     stop = asyncio.Event()
@@ -42,6 +47,7 @@ async def main() -> None:
 
     await stop.wait()
     log.info("收到停止信号, 关闭中...")
+    await sched.stop()
     await mgr.stop()
     await close_database()
 

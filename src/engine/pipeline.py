@@ -46,6 +46,7 @@ class PipelineContext:
     priority: int = 100
     job_id: str = ""  # 入队前生成, 供 prompt 路由分桶用
     prompt_code: Optional[str] = None  # 模板声明的 prompt code(灰度路由用)
+    prompt_variant_id_explicit: Optional[str] = None  # M3: 运营显式指定 variant(不走分桶)
     prompt_variant: Optional[dict[str, Any]] = None  # 路由选中的 main variant
     prompt_variant_shadow: Optional[dict[str, Any]] = None  # D 影子 variant(若有)
     existing_job_id: Optional[str] = None  # 幂等命中时填
@@ -131,9 +132,20 @@ async def mw_prompt_resolve(ctx: PipelineContext, nxt: Callable[[], Awaitable[No
     只有生图类模板(ctx.prompt_code 非空)才路由; 履约模板无 prompt_code 直放过."""
     if ctx.prompt_code:
         from src.engine.prompt_router import resolve_variant, get_shadow_variant
-        ctx.prompt_variant = await resolve_variant(ctx.prompt_code, ctx.job_id)
+        # M3: 运营显式指定 variant 优先(不走哈希分桶, 用于口径对比)
+        if ctx.prompt_variant_id_explicit:
+            from src.services import prompt_service as ps
+            v = await ps.get_variant(ctx.prompt_variant_id_explicit)
+            if v:
+                p = await ps.get_prompt(ctx.prompt_code)
+                ctx.prompt_variant = {
+                    "prompt_id": p.id if p else "", "prompt_code": ctx.prompt_code,
+                    "variant_id": v.id, "version": v.version, "body": v.body,
+                    "rollout_status": v.rollout_status,
+                }
+        else:
+            ctx.prompt_variant = await resolve_variant(ctx.prompt_code, ctx.job_id)
         ctx.prompt_variant_shadow = await get_shadow_variant(ctx.prompt_code)
-        # variant 为 None(prompt 未配 full) → 不阻断, 节点 handler 内降级处理
     await nxt()
 
 
