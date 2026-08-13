@@ -1,0 +1,81 @@
+@import "tailwindcss";
+
+/* ===== Cogniflow 设计系统(Swiss spa 极简) =====
+   2 彩色克制调色板 + Inter + 8pt grid + 4-6px 圆角.
+   严格遵守: 不引第 3 彩色, 状态色仅 dot.
+*/
+
+@theme {
+  /* 基底(暖象牙, 非纯白) */
+  --color-canvas: #fafaf7;
+  --color-surface: #ffffff;
+  --color-surface-alt: #f4f2ed;
+
+  /* 墨(文字) */
+  --color-ink: #1a1a1a;
+  --color-ink-soft: #6e6b65;
+  --color-ink-faint: #b5b2ab;
+
+  /* 线(分隔) */
+  --color-line: #e8e6e1;
+  --color-line-strong: #d4d1ca;
+
+  /* 强调(唯一彩色, 低饱和 sage) */
+  --color-accent: #6b7f6e;
+  --color-accent-soft: #e8ece7;
+
+  /* 状态(低饱和, 仅 dot/badge) */
+  --color-ok: #6b7f6e;
+  --color-warn: #b8916a;
+  --color-err: #9b4a3d;
+  --color-info: #5a6b7a;
+
+  /* 字体 */
+  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Consolas, monospace;
+
+  /* 圆角(克制方正) */
+  --radius-card: 6px;
+  --radius-btn: 4px;
+}
+
+/* 基础重置 */
+html, body, #root {
+  height: 100%;
+  margin: 0;
+}
+body {
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "tnum" 1, "cv05" 1;
+}
+
+/* meta label(Swiss uppercase) */
+.meta-label {
+  font-size: 12px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--color-ink-faint);
+}
+
+/* mono(id/代码) */
+.mono {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+/* 滚动条克制 */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--color-line-strong); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: var(--color-ink-faint); }
+
+/* 过渡统一(Spa 静谧, 仅 opacity/translate) */
+.transition-base {
+  transition: all 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
