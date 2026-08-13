@@ -103,7 +103,7 @@ class DbPollScheduler(TriggerScheduler):
                 await self._fire(t, datetime.now(timezone.utc))
 
     async def _fire(self, trigger: Trigger, now: datetime) -> None:
-        """建 Job + 更新 last_fired_at(幂等)."""
+        """建 Job + 更新 last_fired_at(幂等: 同时刻重复建抛 IntegrityError 静默)."""
         # 校验模板存在
         tpl = await WorkflowTemplate.aio_get_or_none(WorkflowTemplate.code == trigger.template_code)
         if tpl is None:
@@ -113,7 +113,6 @@ class DbPollScheduler(TriggerScheduler):
         run_id = generate_trace_id()
         params = (trigger.config or {}).get("params") or {}
         # 可选: 触发器指定 prompt_variant_id(cron 分析批指定口径)
-        # 存到 extra.prompt_variant 直接绑(运营指定 variant, 不走路由)
         extra: Optional[dict] = None
         pvid = params.get("prompt_variant_id")
         if pvid:
@@ -126,14 +125,22 @@ class DbPollScheduler(TriggerScheduler):
                     "variant_id": v.id, "version": v.version, "body": v.body,
                     "rollout_status": v.rollout_status,
                 }}
-        await Job.aio_create(
-            id=job_id, run_id=run_id, business=tpl.business,
-            template_code=trigger.template_code, template_version=tpl.version,
-            status="queued", priority=100,
-            trigger_source="cron", trigger_ref=trigger.code,
-            idempotency_key=f"cron:{trigger.code}:{now.strftime('%Y%m%d%H%M')}",
-            extra=extra,
-        )
+        try:
+            await Job.aio_create(
+                id=job_id, run_id=run_id, business=tpl.business,
+                template_code=trigger.template_code, template_version=tpl.version,
+                status="queued", priority=100,
+                trigger_source="cron", trigger_ref=trigger.code,
+                idempotency_key=f"cron:{trigger.code}:{now.strftime('%Y%m%d%H%M')}",
+                extra=extra,
+            )
+        except Exception as e:
+            # 幂等命中(IntegrityError): 同时刻已建过, 静默
+            if "duplicate key" in str(e).lower() or "unique" in str(e).lower():
+                log.debug("Trigger {} 幂等命中, 跳过", trigger.code)
+            else:
+                log.warning("Trigger {} 建 Job 失败: {}", trigger.code, e)
+            return
         # 更新 last_fired_at(写 config)
         cfg = dict(trigger.config or {})
         cfg["last_fired_at"] = now.isoformat()

@@ -7,6 +7,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from src.database.models import Artefact
 from src.services import prompt_service as ps
 
 router = APIRouter(prefix="/api/v1/prompts", tags=["Prompt"])
@@ -54,8 +55,13 @@ def _variant_dict(v) -> dict:
 
 # ---- Prompt CRUD ----
 
+VALID_KINDS = {"image_positive", "image_negative", "analysis_attribution"}
+
+
 @router.post("")
 async def create_prompt(req: PromptCreate) -> dict:
+    if req.kind not in VALID_KINDS:
+        raise HTTPException(400, f"kind 非法, 允许: {', '.join(VALID_KINDS)}")
     existing = await ps.get_prompt(req.code)
     if existing is not None:
         raise HTTPException(409, "prompt code 已存在")
@@ -160,3 +166,38 @@ async def record_feedback(code: str, req: FeedbackReq) -> dict:
         raise HTTPException(404, "variant 不存在")
     await ps.record_feedback(req.variant_id, req.metrics)
     return {"status": "recorded"}
+
+
+# ---- 图查看(M4: 运营看生图结果) ----
+
+@router.get("/{code}/variants/{variant_id}/images")
+async def get_variant_images(code: str, variant_id: str, limit: int = 12) -> dict:
+    """查该 variant 生成的图 artefact(前端展示图网格).
+    Artefact kind=image, payload.variant_id 匹配. 返回 url + prompt_actual + 种子."""
+    q = (
+        Artefact.select()
+        .where(Artefact.kind == "image")
+        .order_by(Artefact.created_at.desc())
+        .limit(limit * 3)  # 多取些再过滤(payload 匹配在 Python)
+    )
+    rows = await q.aio_execute()
+    images = []
+    for a in rows:
+        payload = a.payload or {}
+        if payload.get("variant_id") != variant_id:
+            continue
+        # shadow 图标记
+        is_shadow = bool(payload.get("shadow"))
+        url = a.url or ""
+        # mock 图 URL 是相对路径 /static/..., 前端直接用; 真图同理
+        images.append({
+            "ref": a.ref,
+            "url": url,
+            "prompt_actual": payload.get("prompt_actual", ""),
+            "shadow": is_shadow,
+            "job_id": a.job_id,
+            "created_at": a.created_at.isoformat() if a.created_at else None,
+        })
+        if len(images) >= limit:
+            break
+    return {"variant_id": variant_id, "images": images, "count": len(images)}

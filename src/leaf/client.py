@@ -122,10 +122,14 @@ def _mock_response(
     物流(*/create_waybill) → 运单号; 平台(update_tracking) → ok; get_order → 订单; lock → 库存锁;
     生图(generate/imagegen) → 假图 URL(同 idem_key 同图, 验幂等)."""
     if action == "generate" or leaf_code.startswith("imagegen"):
-        # 用 idem_key 的 hash 派生 seed(避免含冒号导致 int 解析失败)
+        # 用 hash 派生 seed + 真存占位图(M4: 前端能展示)
+        from src.services.image_store import save_mock_image, image_url
         h = hashlib.sha256((idem_key or "0").encode()).hexdigest()
         seed = int(h[:6], 16) % 1000
-        return {"image_url": f"mock://image/{h[:8]}", "seed": seed, "request_id": idem_key}
+        prompt_text = (payload or {}).get("prompt", "")
+        filename = save_mock_image(prompt_text, h[:8])
+        return {"image_url": image_url(filename), "seed": seed, "request_id": idem_key,
+                "filename": filename}
     if action == "infer" or leaf_code.startswith("llm"):
         # M3 mock LLM: 按 prompt + 文本简单归类, 返回假归因标签
         # 真实接 LLM API 留后期; 这里据文本关键词给倾向性结论

@@ -21,6 +21,28 @@ export const api = {
   post: <T>(p: string, body?: unknown) => req<T>(p, { method: "POST", body: JSON.stringify(body ?? {}) }),
 };
 
+// ---- Prompt 操作 ----
+export const promptsApi = {
+  create: (code: string, name: string, kind: string, extra?: { geo?: string; country?: string }) =>
+    api.post<{ prompt: Prompt }>("/api/v1/prompts", { code, name, kind, created_by: "ops", ...extra }),
+  createVariant: (code: string, version: string, body: string, description?: string) =>
+    api.post<{ variant: PromptVariant }>(`/api/v1/prompts/${code}/variants`, { version, body, description }),
+  rollout: (code: string, variantId: string, status: string, percent?: number) =>
+    api.post<{ variant: PromptVariant }>(`/api/v1/prompts/${code}/variants/${variantId}/rollout`, { status, percent }),
+  rollback: (code: string) =>
+    api.post<{ status: string }>(`/api/v1/prompts/${code}/rollback`),
+};
+
+export interface VariantImage {
+  ref: string; url: string; prompt_actual: string;
+  shadow: boolean; job_id: string; created_at: string | null;
+}
+
+export const imagesApi = {
+  forVariant: (code: string, variantId: string) =>
+    api.get<{ variant_id: string; images: VariantImage[]; count: number }>(`/api/v1/prompts/${code}/variants/${variantId}/images`),
+};
+
 // ---- 类型(对齐后端) ----
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "timeout";
 export type NodeStatus = "pending" | "running" | "succeeded" | "failed" | "skipped" | "blocked";

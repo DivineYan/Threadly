@@ -1,22 +1,32 @@
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Undo2, GitFork, Eye, Scale } from "lucide-react";
+import { ArrowLeft, Columns2, ExternalLink, Eye, GitFork, Image as ImageIcon, LoaderCircle, Plus, Scale, Send, Undo2, X } from "lucide-react";
 import { AppShell } from "../components/AppShell";
-import { Card, CardHeader, Button, StatusBadge, Empty, Table, Th, Td, Tr } from "../components/ui";
-import { api, type Prompt, type PromptVariant } from "../lib/api";
+import { Card, CardHeader, Button, StatusBadge, Empty, Table, Th, Td, Tr, Input, Label, fmtTime } from "../components/ui";
+import { api, promptsApi, imagesApi, type Prompt, type PromptVariant, type VariantImage } from "../lib/api";
 import { clsx } from "clsx";
 
 export function Prompts() {
   const [selCode, setSelCode] = useState<string | null>(null);
+  const [showNewPrompt, setShowNewPrompt] = useState(false);
   const { data: prompts } = useQuery({
     queryKey: ["prompts"],
     queryFn: () => api.get<{ prompts: Prompt[] }>("/api/v1/prompts"),
   });
   const list = prompts?.prompts ?? [];
 
+  if (showNewPrompt) {
+    return <NewPromptForm onBack={() => setShowNewPrompt(false)} onCreated={(code) => { setShowNewPrompt(false); setSelCode(code); }} />;
+  }
+
   if (!selCode) {
     return (
       <AppShell title="Prompts" subtitle="Version management & grayscale rollout">
+        <div className="flex justify-end mb-4">
+          <Button variant="primary" onClick={() => setShowNewPrompt(true)}>
+            <Plus size={14} strokeWidth={1.5} /> New Prompt
+          </Button>
+        </div>
         <Card>
           <CardHeader title="Prompt Catalog" meta="Registered prompt codes" />
           {list.length === 0 ? <Empty text="No prompts configured" /> : (
@@ -27,7 +37,7 @@ export function Prompts() {
                   <Tr key={p.id} onClick={() => setSelCode(p.code)}>
                     <Td className="mono font-medium">{p.code}</Td>
                     <Td>{p.name}</Td>
-                    <Td className="text-ink-soft">{p.kind}</Td>
+                    <Td className="text-ink-soft text-xs">{p.kind}</Td>
                     <Td className="text-ink-soft">{p.country || p.geo || "—"}</Td>
                     <Td>{p.is_active ? <StatusBadge status="ok" /> : <StatusBadge status="err" />}</Td>
                   </Tr>
@@ -43,14 +53,69 @@ export function Prompts() {
   return <PromptDetail code={selCode} onBack={() => setSelCode(null)} />;
 }
 
+// ---- 新建 Prompt 表单 ----
+function NewPromptForm({ onBack, onCreated }: { onBack: () => void; onCreated: (code: string) => void }) {
+  const [code, setCode] = useState("");
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState("image_positive");
+  const [country, setCountry] = useState("");
+  const [error, setError] = useState("");
+  const mut = useMutation({
+    mutationFn: () => promptsApi.create(code, name, kind, country ? { country } : undefined),
+    onSuccess: () => onCreated(code),
+    onError: (e: Error) => setError(e.message),
+  });
+
+  return (
+    <AppShell title="New Prompt" subtitle="Register a prompt code">
+      <Button variant="text" onClick={onBack} className="mb-4"><ArrowLeft size={14} strokeWidth={1.5} /> Back</Button>
+      <Card className="max-w-lg">
+        <div className="p-6 space-y-4">
+          <div>
+            <Label>Code</Label>
+            <Input value={code} onChange={(e) => setCode(e.target.value)} placeholder="product_image_banner" className="w-full mono" />
+            <p className="text-xs text-ink-faint mt-1">Unique identifier, lowercase with underscores</p>
+          </div>
+          <div>
+            <Label>Name</Label>
+            <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="商品 Banner 图" className="w-full" />
+          </div>
+          <div>
+            <Label>Kind</Label>
+            <select value={kind} onChange={(e) => setKind(e.target.value)} className="w-full h-8 px-3 rounded-[4px] border border-line-strong bg-surface text-sm">
+              <option value="image_positive">image_positive (生图正向)</option>
+              <option value="image_negative">image_negative (生图负向)</option>
+              <option value="analysis_attribution">analysis_attribution (分析口径)</option>
+            </select>
+          </div>
+          <div>
+            <Label>Market (optional)</Label>
+            <Input value={country} onChange={(e) => setCountry(e.target.value)} placeholder="US / CN / ..." className="w-full" />
+          </div>
+          {error && <p className="text-xs text-err">{error}</p>}
+          <div className="flex gap-2 pt-2">
+            <Button variant="primary" onClick={() => mut.mutate()} disabled={!code || !name}>
+              <Send size={14} strokeWidth={1.5} /> Create
+            </Button>
+            <Button variant="text" onClick={onBack}>Cancel</Button>
+          </div>
+        </div>
+      </Card>
+    </AppShell>
+  );
+}
+
+// ---- Prompt 详情 + 灰度控制 + 版本管理 ----
 function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
   const qc = useQueryClient();
+  const [showNewVariant, setShowNewVariant] = useState(false);
+  const [viewImagesFor, setViewImagesFor] = useState<PromptVariant | null>(null);
   const { data } = useQuery({
     queryKey: ["prompt", code],
     queryFn: () => api.get<{ prompt: Prompt; variants: PromptVariant[] }>(`/api/v1/prompts/${code}`),
   });
   const rollbackMut = useMutation({
-    mutationFn: () => api.post(`/api/v1/prompts/${code}/rollback`),
+    mutationFn: () => promptsApi.rollback(code),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["prompt", code] }),
   });
 
@@ -61,13 +126,18 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
 
   return (
     <AppShell title={`Prompts / ${code}`} subtitle="Grayscale rollout & version control">
-      <Button variant="text" onClick={onBack} className="mb-4">← Back to catalog</Button>
+      <div className="flex items-center justify-between mb-4">
+        <Button variant="text" onClick={onBack}><ArrowLeft size={14} strokeWidth={1.5} /> Back to catalog</Button>
+        <Button variant="primary" onClick={() => setShowNewVariant(true)}>
+          <Plus size={14} strokeWidth={1.5} /> New Variant
+        </Button>
+      </div>
 
-      {/* 灰度控制面板(核心) */}
+      {/* 灰度控制面板 */}
       <Card className="mb-6">
         <CardHeader
           title="Rollout Control"
-          meta="New-old variant replacement — your core need"
+          meta="New-old variant replacement"
           action={
             <Button variant="danger" onClick={() => rollbackMut.mutate()} disabled={!canary}>
               <Undo2 size={14} strokeWidth={1.5} /> Rollback
@@ -81,27 +151,243 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
         </div>
       </Card>
 
-      {/* 版本列表 */}
+      {/* 版本列表 + 发布操作 */}
       <Card>
-        <CardHeader title="All Variants" meta="Version history & metrics" />
-        <Table>
-          <thead><tr><Th>Version</Th><Th>Status</Th><Th>Percent</Th><Th>Description</Th><Th>Metrics</Th></tr></thead>
-          <tbody>
-            {variants.map((v) => (
-              <Tr key={v.id}>
-                <Td className="mono font-medium">{v.version}</Td>
-                <Td><StatusBadge status={v.rollout_status === "full" ? "ok" : v.rollout_status === "canary" ? "running" : v.rollout_status === "retired" ? "err" : "queued"} /></Td>
-                <Td className="tabular-nums text-ink-soft">{v.rollout_percent}%</Td>
-                <Td className="text-ink-soft text-xs max-w-[200px] truncate">{v.description || "—"}</Td>
-                <Td className="text-xs text-ink-faint">
-                  {v.metrics ? Object.entries(v.metrics).map(([k, n]) => `${k}:${n}`).join("  ") : "—"}
-                </Td>
-              </Tr>
-            ))}
-          </tbody>
-        </Table>
+        <CardHeader title="All Variants" meta="Version history, rollout actions & metrics" />
+        {variants.length === 0 ? <Empty text="No variants yet — create one" /> : (
+          <Table>
+            <thead>
+              <tr><Th>Version</Th><Th>Status</Th><Th>Traffic</Th><Th>Description</Th><Th>Metrics</Th><Th>Actions</Th></tr>
+            </thead>
+            <tbody>
+              {variants.map((v) => (
+                <Tr key={v.id}>
+                  <Td className="mono font-medium">{v.version}</Td>
+                  <Td><StatusBadge status={v.rollout_status === "full" ? "ok" : v.rollout_status === "canary" ? "running" : v.rollout_status === "retired" ? "info" : "queued"} /></Td>
+                  <Td className="tabular-nums text-ink-soft">{v.rollout_percent}%</Td>
+                  <Td className="text-ink-soft text-xs max-w-[200px] truncate">{v.description || "—"}</Td>
+                  <Td className="text-xs text-ink-faint">
+                    {v.metrics ? Object.entries(v.metrics).map(([k, n]) => `${k}:${n}`).join("  ") : "—"}
+                  </Td>
+                  <Td>
+                    <div className="flex items-center gap-1.5">
+                      <VariantActions code={code} variant={v} />
+                      <button
+                        onClick={() => setViewImagesFor(v)}
+                        className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-ink-soft border border-line hover:bg-surface-alt hover:text-ink flex items-center gap-1"
+                      >
+                        <ImageIcon size={12} strokeWidth={1.5} /> Images
+                      </button>
+                    </div>
+                  </Td>
+                </Tr>
+              ))}
+            </tbody>
+          </Table>
+        )}
       </Card>
+
+      {showNewVariant && (
+        <NewVariantDrawer code={code} onClose={() => setShowNewVariant(false)} />
+      )}
+      {viewImagesFor && (
+        <ImageGalleryDrawer
+          code={code}
+          primary={viewImagesFor}
+          variants={variants}
+          onClose={() => setViewImagesFor(null)}
+        />
+      )}
     </AppShell>
+  );
+}
+
+// ---- 版本发布操作按钮 ----
+function VariantActions({ code, variant }: { code: string; variant: PromptVariant }) {
+  const qc = useQueryClient();
+  const percent = 5;
+  const rolMut = useMutation({
+    mutationFn: (args: { status: string; percent?: number }) => promptsApi.rollout(code, variant.id, args.status, args.percent),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["prompt", code] }),
+  });
+
+  if (variant.rollout_status === "full") {
+    return <span className="text-xs text-ink-faint">— Active —</span>;
+  }
+  if (variant.rollout_status === "retired") {
+    return <span className="text-xs text-ink-faint">— Retired —</span>;
+  }
+
+  return (
+    <div className="flex items-center gap-1.5">
+      {/* draft/canary/shadow 可操作 */}
+      <button
+        onClick={() => rolMut.mutate({ status: "canary", percent })}
+        className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-accent border border-accent/40 hover:bg-accent-soft"
+        title="Canary 5%"
+      >
+        Canary
+      </button>
+      <button
+        onClick={() => rolMut.mutate({ status: "full" })}
+        className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-ink border border-line-strong hover:bg-surface-alt"
+      >
+        Full
+      </button>
+      <button
+        onClick={() => rolMut.mutate({ status: "shadow" })}
+        className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-ink-soft border border-line hover:bg-surface-alt"
+      >
+        Shadow
+      </button>
+    </div>
+  );
+}
+
+// ---- 图产物画廊: 只消费 Artefact, 不改变工作流或发布语义 ----
+function ImageGalleryDrawer({
+  code, primary, variants, onClose,
+}: {
+  code: string; primary: PromptVariant; variants: PromptVariant[]; onClose: () => void;
+}) {
+  const [compareId, setCompareId] = useState("");
+  const [selected, setSelected] = useState<VariantImage | null>(null);
+  const { data: primaryData, isLoading: primaryLoading } = useQuery({
+    queryKey: ["variant-images", code, primary.id],
+    queryFn: () => imagesApi.forVariant(code, primary.id),
+  });
+  const { data: compareData, isLoading: compareLoading } = useQuery({
+    queryKey: ["variant-images", code, compareId],
+    queryFn: () => imagesApi.forVariant(code, compareId),
+    enabled: Boolean(compareId),
+  });
+  const comparable = variants.filter((v) => v.id !== primary.id);
+
+  return (
+    <>
+      <div className="fixed inset-0 bg-ink/10 transition-base z-40" onClick={onClose} />
+      <aside className="fixed right-0 top-0 z-50 h-full w-full max-w-[920px] bg-surface border-l border-line shadow-sm overflow-y-auto"
+        style={{ animation: "slideIn 200ms ease-out" }}>
+        <div className="min-h-14 px-6 py-3 border-b border-line flex items-center justify-between gap-4">
+          <div>
+            <p className="text-[15px] font-semibold">Generated images</p>
+            <p className="text-xs text-ink-soft mt-0.5"><span className="mono">{primary.version}</span> · persisted workflow artefacts</p>
+          </div>
+          <button onClick={onClose} aria-label="Close image gallery" className="text-ink-faint hover:text-ink transition-base"><X size={18} strokeWidth={1.5} /></button>
+        </div>
+        <div className="p-6 space-y-6">
+          {comparable.length > 0 && (
+            <div className="flex flex-wrap items-center gap-3 border-b border-line pb-5">
+              <Columns2 size={15} strokeWidth={1.5} className="text-ink-faint" />
+              <span className="text-xs text-ink-soft">Compare with</span>
+              <select value={compareId} onChange={(e) => setCompareId(e.target.value)} className="h-8 px-2 rounded-[4px] border border-line-strong bg-surface text-sm text-ink focus:outline-none focus:border-accent">
+                <option value="">Single version</option>
+                {comparable.map((v) => <option key={v.id} value={v.id}>{v.version} · {v.rollout_status}</option>)}
+              </select>
+              {compareId && <span className="text-xs text-ink-faint">Each column shows the latest 12 outputs.</span>}
+            </div>
+          )}
+          <div className={clsx("grid gap-6", compareId ? "grid-cols-1 lg:grid-cols-2" : "grid-cols-1")}>
+            <ImageColumn title={primary.version} status={primary.rollout_status} images={primaryData?.images} loading={primaryLoading} onSelect={setSelected} />
+            {compareId && <ImageColumn title={variants.find((v) => v.id === compareId)?.version ?? "Comparison"} status={variants.find((v) => v.id === compareId)?.rollout_status ?? ""} images={compareData?.images} loading={compareLoading} onSelect={setSelected} />}
+          </div>
+        </div>
+      </aside>
+      {selected && <ImageLightbox image={selected} onClose={() => setSelected(null)} />}
+      <style>{`@keyframes slideIn { from { transform: translateX(20px); opacity: 0 } to { transform: translateX(0); opacity: 1 } }`}</style>
+    </>
+  );
+}
+
+function ImageColumn({ title, status, images, loading, onSelect }: { title: string; status: string; images?: VariantImage[]; loading: boolean; onSelect: (image: VariantImage) => void }) {
+  return (
+    <section>
+      <div className="flex items-baseline justify-between mb-3">
+        <div className="flex items-center gap-2"><span className="mono text-sm font-medium">{title}</span><span className="text-[11px] text-ink-faint">{status}</span></div>
+        <span className="text-xs text-ink-faint">{images?.length ?? 0} outputs</span>
+      </div>
+      {loading ? <div className="h-48 flex items-center justify-center border border-line rounded-[6px] text-ink-faint"><LoaderCircle size={16} strokeWidth={1.5} className="animate-spin" /></div>
+        : !images?.length ? <div className="h-48 flex flex-col items-center justify-center border border-dashed border-line-strong rounded-[6px] text-center px-6"><ImageIcon size={18} strokeWidth={1.5} className="text-ink-faint mb-2" /><p className="text-sm text-ink-soft">No generated images yet</p><p className="text-xs text-ink-faint mt-1">Run an image workflow using this version to create persisted outputs.</p></div>
+          : <div className="grid grid-cols-2 gap-3">{images.map((image) => <button key={image.ref} onClick={() => onSelect(image)} className="group text-left border border-line rounded-[6px] overflow-hidden bg-canvas hover:border-line-strong transition-base"><div className="aspect-square bg-surface-alt overflow-hidden"><img src={image.url} alt="Generated product visual" className="w-full h-full object-cover transition-base group-hover:scale-[1.02]" /></div><div className="px-3 py-2"><div className="flex items-center justify-between gap-2"><span className="text-[11px] text-ink-faint">{fmtTime(image.created_at)}</span>{image.shadow && <span className="text-[10px] text-ink-soft border border-line px-1.5 py-0.5 rounded-[3px]">Shadow</span>}</div><p className="text-xs text-ink-soft truncate mt-1">{image.prompt_actual || "Prompt unavailable"}</p></div></button>)}</div>}
+    </section>
+  );
+}
+
+function ImageLightbox({ image, onClose }: { image: VariantImage; onClose: () => void }) {
+  return (
+    <div className="fixed inset-0 z-[60] bg-ink/70 p-5 md:p-10 flex items-center justify-center" onClick={onClose}>
+      <article className="max-w-5xl w-full max-h-full bg-surface rounded-[6px] overflow-auto" onClick={(e) => e.stopPropagation()}>
+        <div className="px-5 py-3 border-b border-line flex justify-between items-center"><span className="meta-label">Generated artefact</span><button onClick={onClose} aria-label="Close image preview" className="text-ink-faint hover:text-ink"><X size={18} strokeWidth={1.5} /></button></div>
+        <div className="grid md:grid-cols-[minmax(0,1fr)_260px]"><div className="bg-canvas flex items-center justify-center"><img src={image.url} alt="Generated product visual" className="max-h-[70vh] w-auto object-contain" /></div><div className="p-5 border-t md:border-t-0 md:border-l border-line space-y-4"><div><p className="meta-label mb-1">Created</p><p className="text-sm text-ink">{fmtTime(image.created_at)}</p></div><div><p className="meta-label mb-1">Prompt</p><p className="text-xs text-ink-soft leading-relaxed break-words">{image.prompt_actual || "Unavailable"}</p></div><div><p className="meta-label mb-1">Workflow</p><p className="mono text-xs text-ink-soft break-all">{image.job_id}</p></div>{image.shadow && <p className="text-xs text-ink-soft border border-line rounded-[4px] p-2">Shadow output: recorded for comparison and not published.</p>}<a href={image.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-xs font-medium text-accent hover:text-ink transition-base"><ExternalLink size={13} strokeWidth={1.5} /> Open original</a></div></div>
+      </article>
+    </div>
+  );
+}
+
+// ---- 新建 Variant 抽屉(写 prompt body) ----
+function NewVariantDrawer({ code, onClose }: { code: string; onClose: () => void }) {
+  const qc = useQueryClient();
+  const [version, setVersion] = useState("");
+  const [body, setBody] = useState("");
+  const [description, setDescription] = useState("");
+  const [error, setError] = useState("");
+  const mut = useMutation({
+    mutationFn: () => promptsApi.createVariant(code, version, body, description || undefined),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ["prompt", code] }); onClose(); },
+    onError: (e: Error) => setError(e.message),
+  });
+
+  return (
+    <>
+      <div className="fixed inset-0 bg-ink/10 transition-base" onClick={onClose} />
+      <div className="fixed right-0 top-0 h-full w-[520px] bg-surface border-l border-line shadow-sm overflow-y-auto"
+           style={{ animation: "slideIn 200ms ease-out" }}>
+        <div className="h-14 px-6 border-b border-line flex items-center justify-between">
+          <span className="text-[15px] font-semibold">New Variant</span>
+          <button onClick={onClose} className="text-ink-faint hover:text-ink transition-base">
+            <X size={18} strokeWidth={1.5} />
+          </button>
+        </div>
+        <div className="p-6 space-y-5">
+          <div>
+            <Label>Version</Label>
+            <Input value={version} onChange={(e) => setVersion(e.target.value)} placeholder="v3" className="w-full mono" />
+          </div>
+          <div>
+            <Label>Prompt Body</Label>
+            <p className="text-xs text-ink-faint mb-2">Use {"{product_name}"}, {"{category}"}, {"{country}"} as variables. This is a template — variables fill at generation time.</p>
+            <textarea
+              value={body}
+              onChange={(e) => setBody(e.target.value)}
+              rows={10}
+              placeholder="product photo of {product_name}, {category} category, studio lighting, 4K detail..."
+              className="w-full p-3 rounded-[4px] border border-line-strong bg-canvas text-sm text-ink mono resize-y focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/20 transition-base"
+            />
+          </div>
+          <div>
+            <Label>Description</Label>
+            <Input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What changed in this version" className="w-full" />
+          </div>
+          {error && <p className="text-xs text-err">{error}</p>}
+          <div className="flex gap-2 pt-2">
+            <Button variant="primary" onClick={() => mut.mutate()} disabled={!version || !body}>
+              <Send size={14} strokeWidth={1.5} /> Save as Draft
+            </Button>
+            <Button variant="text" onClick={onClose}>Cancel</Button>
+          </div>
+          <div className="border-t border-line pt-4 mt-4">
+            <p className="meta-label mb-2">After saving</p>
+            <p className="text-xs text-ink-soft leading-relaxed">
+              Variant is saved as <span className="font-medium">draft</span>. Use the action buttons in the variants table to publish —
+              <span className="text-accent"> Canary</span> (small traffic),
+              <span className="text-ink"> Full</span> (all traffic),
+              or <span className="text-ink-soft">Shadow</span> (background, not published).
+            </p>
+          </div>
+        </div>
+        <style>{`@keyframes slideIn { from { transform: translateX(20px); opacity: 0 } to { transform: translateX(0); opacity: 1 } }`}</style>
+      </div>
+    </>
   );
 }
 

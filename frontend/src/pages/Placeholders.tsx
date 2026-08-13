@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { GitBranch, Clock, Plug, Settings as SettingsIcon } from "lucide-react";
+import { GitBranch, Plug, Settings as SettingsIcon } from "lucide-react";
 import { AppShell } from "../components/AppShell";
-import { Card, CardHeader, Table, Th, Td, Tr, Empty, StatusBadge, Button } from "../components/ui";
+import { Card, CardHeader, Table, Th, Td, Tr, Empty, StatusBadge } from "../components/ui";
 import { api, type Trigger, type Leaf } from "../lib/api";
 
 export function Workflows() {

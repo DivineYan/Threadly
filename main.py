@@ -14,6 +14,7 @@ if sys.platform == "win32":
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from loguru import logger as log
 
 from src.api import create_api_router
@@ -46,6 +47,12 @@ app.add_middleware(
 )
 
 app.include_router(create_api_router())
+
+# 静态文件: mock 生图占位图(GET /static/images/xxx.png)
+from pathlib import Path as _Path  # noqa: E402
+_static_dir = _Path(__file__).parent / "static"
+_static_dir.mkdir(exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(_static_dir)), name="static")
 
 
 @app.get("/health")

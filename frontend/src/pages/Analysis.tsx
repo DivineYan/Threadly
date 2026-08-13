@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Columns2, BarChart3 } from "lucide-react";
+import { Columns2 } from "lucide-react";
 import { AppShell } from "../components/AppShell";
 import { Card, CardHeader, Table, Th, Td, Tr, Empty, StatusBadge } from "../components/ui";
 import { api, type AnalysisResult } from "../lib/api";
@@ -20,8 +20,6 @@ export function Analysis() {
   });
 
   const all = results?.results ?? [];
-  const snapshots = [...new Set(all.map((r) => r.snapshot_fingerprint))];
-
   return (
     <AppShell title="Analysis" subtitle="Attribution results & caliber comparison">
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

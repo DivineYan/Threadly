@@ -8,6 +8,8 @@ build/
 .pytest_cache/
 .mypy_cache/
 *.log
+static/images/*
+!static/images/.gitkeep
 .DS_Store
 .vscode/
 .idea/
