@@ -157,7 +157,7 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
         {variants.length === 0 ? <Empty text="No variants yet — create one" /> : (
           <Table>
             <thead>
-              <tr><Th>Version</Th><Th>Status</Th><Th>Traffic</Th><Th>Description</Th><Th>Metrics</Th><Th>Actions</Th></tr>
+              <tr><Th>Version</Th><Th>Status</Th><Th>Traffic</Th><Th>Description</Th><Th>Metrics</Th><Th>Actions</Th><Th>Images</Th></tr>
             </thead>
             <tbody>
               {variants.map((v) => (
@@ -170,15 +170,15 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
                     {v.metrics ? Object.entries(v.metrics).map(([k, n]) => `${k}:${n}`).join("  ") : "—"}
                   </Td>
                   <Td>
-                    <div className="flex items-center gap-1.5">
-                      <VariantActions code={code} variant={v} />
-                      <button
-                        onClick={() => setViewImagesFor(v)}
-                        className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-ink-soft border border-line hover:bg-surface-alt hover:text-ink flex items-center gap-1"
-                      >
-                        <ImageIcon size={12} strokeWidth={1.5} /> Images
-                      </button>
-                    </div>
+                    <VariantActions code={code} variant={v} />
+                  </Td>
+                  <Td>
+                    <button
+                      onClick={() => setViewImagesFor(v)}
+                      className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-ink-soft border border-line hover:bg-surface-alt hover:text-ink flex items-center gap-1"
+                    >
+                      <ImageIcon size={12} strokeWidth={1.5} /> Images
+                    </button>
                   </Td>
                 </Tr>
               ))}
@@ -205,7 +205,7 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
 // ---- 版本发布操作按钮 ----
 function VariantActions({ code, variant }: { code: string; variant: PromptVariant }) {
   const qc = useQueryClient();
-  const percent = 5;
+  const [percent, setPercent] = useState(5);
   const rolMut = useMutation({
     mutationFn: (args: { status: string; percent?: number }) => promptsApi.rollout(code, variant.id, args.status, args.percent),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["prompt", code] }),
@@ -220,11 +220,20 @@ function VariantActions({ code, variant }: { code: string; variant: PromptVarian
 
   return (
     <div className="flex items-center gap-1.5">
-      {/* draft/canary/shadow 可操作 */}
+      <input
+        type="number"
+        min={1}
+        max={100}
+        value={percent}
+        onChange={(event) => setPercent(Math.min(100, Math.max(1, Number(event.target.value) || 1)))}
+        aria-label="Canary traffic percentage"
+        className="h-7 w-12 px-1.5 rounded-[4px] border border-line text-right text-[11px] tabular-nums text-ink focus:outline-none focus:border-accent"
+      />
+      <span className="text-[11px] text-ink-faint -ml-1">%</span>
       <button
         onClick={() => rolMut.mutate({ status: "canary", percent })}
         className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-accent border border-accent/40 hover:bg-accent-soft"
-        title="Canary 5%"
+        title={`Canary ${percent}%`}
       >
         Canary
       </button>
