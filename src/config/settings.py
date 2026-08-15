@@ -44,6 +44,14 @@ class DatabaseSettings:
     port: int
     user: str
     password: str
+    pool_min_size: int = 1
+    pool_max_size: int = 4
+
+    def __post_init__(self) -> None:
+        if self.pool_min_size < 0 or self.pool_max_size < 1:
+            raise ValueError("database pool bounds require min >= 0 and max >= 1")
+        if self.pool_min_size > self.pool_max_size:
+            raise ValueError("database pool min cannot exceed max")
 
     @classmethod
     def from_env(cls, prefix: str) -> "DatabaseSettings":
@@ -53,6 +61,8 @@ class DatabaseSettings:
             port=int(_require_env(f"{prefix}_DATABASE_PORT")),
             user=_require_env(f"{prefix}_DATABASE_USER"),
             password=_require_env(f"{prefix}_DATABASE_PASSWORD"),
+            pool_min_size=_int_env(f"{prefix}_DATABASE_POOL_MIN_SIZE", 1),
+            pool_max_size=_int_env(f"{prefix}_DATABASE_POOL_MAX_SIZE", 4),
         )
 
 
