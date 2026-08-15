@@ -41,12 +41,19 @@ class WorkflowRunner:
     async def run(self) -> None:
         """跑完整条 Job. 成功 → succeeded; 失败 → failed; gate → blocked."""
         # 崩溃恢复: 把上次没跑完的 running 节点回退 pending
-        await dao.reset_running_nodes(self.job.id)
+        recovered = await dao.reset_running_nodes(self.job.id)
         # 根 span
         self.root_span_id = await self.span_rec.open(
             name=f"job:{self.job.id}", kind="node",
             parent_span_id=None, node_instance_id=None,
         )
+        if recovered:
+            # 崩溃恢复埋点: recovered>0 ⇒ 上次运行中断, 本次从检查点补跑
+            await dao.write_span(
+                run_id=self.job.run_id, parent_span_id=None,
+                name="crash_recovery", kind="node", status="ok",
+                node_snapshot={"crash_recovered_nodes": recovered},
+            )
         try:
             await self._seed_start_nodes()
             await self._drain_loop()

@@ -9,13 +9,15 @@ from __future__ import annotations
 ANALYSIS_V1 = {
     "code": "analysis_v1",
     "business": "analysis",
-    "version": 1,
+    "version": 2,  # v2: snapshot 接 shopee_review adapter(多源取数)
     "is_active": True,
     "nodes": [
         {
             "node_id": "snapshot",
             "kind": "snapshot",
-            "leaf_config": {},
+            "leaf_config": {"sources": [
+                {"leaf_ref": "shopee_review", "action": "fetch"},
+            ]},
             "retry": 0, "timeout_ms": 30000,
             "failure_policy": {"type": "abort"},
         },

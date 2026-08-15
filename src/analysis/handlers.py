@@ -48,28 +48,70 @@ def _mock_reviews(n: int = 100) -> list[dict]:
         ("太贵了不值这个价", "price"),
         ("delivery was quick, happy", "service"),
     ]
-    return [{"id": f"r_{i}", "text": rng.choice(templates)[0], "rating": rng.randint(1, 5)}
+    return [{"id": f"r_{i}", "text": rng.choice(templates)[0], "rating": rng.randint(1, 5),
+             "content_type": "review"}
             for i in range(n)]
 
 
 @register_handler
 class SnapshotHandler(NodeHandler):
-    """锁数据快照: 拉数据(mock) → 算指纹 → 产 snapshot artefact. 天然幂等(同数据同指纹)."""
+    """锁数据快照: 拉评论数据 → 算指纹 → 产 snapshot artefact. 天然幂等(同数据同指纹).
+
+    数据源(决策①c 扩展):
+    - leaf_config.sources 声明了 adapter 叶子 → 调各源 fetch, 合并(各源 adapter 已落库 comments
+      并补 content_type). 多源去重 by id(source:external_id 已在 adapter 保证唯一).
+    - 无 sources → 退回 _mock_reviews(向后兼容, mock 补 content_type=review).
+    """
 
     kind = "snapshot"
 
     async def run(self, ctx: NodeContext) -> NodeResult:
-        # M3 mock: 生成 100 条评论(决策①c). 真数据源: 接评论 API, 调用叶子拉取.
-        # 真接时: leaf_client.call("review_api", "fetch", payload={...})
-        data = _mock_reviews(100)
+        """多源 fetch: 优先 Job input_payload.sources(运营多选的 leaf_code 列表),
+        无则用模板 leaf_config.sources, 再无退回 mock(兼容).
+        各源返 {items:[...]}(adapter 统一形) 或 {reviews:[...]}(评论兼容); 合并.
+        某源失败/未接真 → 跳过该源, 不挂整 Job(该源0条)."""
+        input_payload = ctx.in_artefacts[0]["payload"] if ctx.in_artefacts else {}
+        dyn_sources = input_payload.get("sources")  # list[str] leaf_code
+        if dyn_sources:
+            sources = [{"leaf_ref": s, "action": "fetch"} for s in dyn_sources]
+        else:
+            sources = (ctx.leaf_config or {}).get("sources")
+        query = input_payload.get("query", "")
+        log.info("SnapshotHandler sources={} query={!r}", [s.get("leaf_ref") for s in (sources or [])], query[:40])
+
+        data: list[dict] = []
+        src_codes: list[str] = []
+        for src in (sources or []):
+            leaf_ref = src.get("leaf_ref")
+            if not leaf_ref:
+                continue
+            try:
+                resp = await leaf_client.call(
+                    leaf_ref, src.get("action", "fetch"),
+                    payload={"range": src.get("range")},
+                    idempotency_key=f"{ctx.job_id}:{ctx.node_instance.id}:{leaf_ref}",
+                )
+            except LeafCallError as e:
+                log.warning("源 {} 拉取失败, 跳过: {}", leaf_ref, e)
+                continue
+            items = (resp or {}).get("items") or (resp or {}).get("reviews") or []
+            data.extend(items)
+            src_codes.append(leaf_ref)
+
+        if not data and not src_codes:
+            # 全无源 → 退回 mock(兼容旧)
+            data = _mock_reviews(100)
+            src_codes = ["mock"]
+
         fp = _fingerprint(data)
         snap_at = datetime.now(timezone.utc).isoformat()
         return NodeResult(
             status="succeeded",
             out_artefact_kind="snapshot",
             out_artefact_payload={"data": data, "fingerprint": fp, "snapshot_at": snap_at,
-                                  "sample_count": len(data)},
-            node_snapshot={"fingerprint": fp, "sample_count": len(data), "snapshot_at": snap_at},
+                                  "sample_count": len(data), "sources": src_codes, "query": query},
+            node_snapshot={"fingerprint": fp, "sample_count": len(data), "snapshot_at": snap_at,
+                           "sources": src_codes},
         )
 
 
@@ -100,7 +142,8 @@ class CleanseHandler(NodeHandler):
             status="succeeded",
             out_artefact_kind="cleansed",
             out_artefact_payload={"data": cleansed, "fingerprint": snap.get("fingerprint"),
-                                  "snapshot_at": snap.get("snapshot_at")},
+                                  "snapshot_at": snap.get("snapshot_at"),
+                                  "sources": snap.get("sources"), "query": snap.get("query")},
             node_snapshot={"cleansed_count": len(cleansed), "deduped": len(data) - len(cleansed)},
         )
 
@@ -120,15 +163,17 @@ class ShardHandler(NodeHandler):
             out_artefact_kind="shards",
             out_artefact_payload={"shards": shards, "shard_count": len(shards),
                                   "fingerprint": cleansed.get("fingerprint"),
-                                  "snapshot_at": cleansed.get("snapshot_at")},
+                                  "snapshot_at": cleansed.get("snapshot_at"),
+                                  "sources": cleansed.get("sources"),
+                                  "query": cleansed.get("query")},
             node_snapshot={"shard_count": len(shards), "shard_size": SHARD_SIZE},
         )
 
 
 @register_handler
 class InferHandler(NodeHandler):
-    """核心: 分片并发调 LLM, 用口径 prompt. 分片级 checkpoint(决策②a), 挂了续片不重头.
-    Semaphore 限并发(INFER_CONCURRENCY)防 LLM 限流."""
+    """A单轮: 收全量数据 + 运营query → 单次调 llm_analyze → LLM吃数据按query分析 → 返结果.
+    幂等: checkpoint 存 done, 重跑跳过. 数据量大超LLM token 是后置问题(后续再分片)."""
 
     kind = "infer"
 
@@ -136,93 +181,68 @@ class InferHandler(NodeHandler):
         shards_art = ctx.in_artefacts[0]["payload"] if ctx.in_artefacts else {}
         shards = shards_art.get("shards", [])
         fingerprint = shards_art.get("fingerprint")
+        sources = shards_art.get("sources") or []
+        query = shards_art.get("query", "")
 
-        # 口径 prompt(运营指定 variant, 在 Job.extra.prompt_variant)
-        variant = ctx.prompt_variant
-        if not variant:
-            return NodeResult(status="failed", error="无口径 prompt variant 绑定")
-        # 拼装实际口径 prompt(复用 M2 模板, variables 从 snapshot_at 等)
-        prompt_actual = variant.get("body", "")
+        # 口径 prompt(可选, 给 LLM 额外指引); A单轮可纯靠 query
+        variant = ctx.prompt_variant or {}
+        caliber_body = variant.get("body", "")
 
         ckpt = dict(ctx.checkpoint_data)
-        results: list[dict] = [None] * len(shards)  # type: ignore[list-item]
-        sem = asyncio.Semaphore(INFER_CONCURRENCY)
-
-        async def infer_shard(idx: int, shard: list):
-            # 分片级幂等: 已完成跳过
-            if ckpt.get(f"shard_{idx}_done"):
-                results[idx] = ckpt[f"shard_{idx}_result"]
-                return
-            async with sem:
-                texts = [d.get("text", "") for d in shard]
-                try:
-                    resp = await leaf_client.call(
-                        "llm_analyze", "infer",
-                        payload={"texts": texts, "prompt": prompt_actual, "fingerprint": fingerprint},
-                        idempotency_key=f"{ctx.job_id}:{ctx.node_instance.id}:{idx}",
-                    )
-                except LeafCallError as e:
-                    raise _ShardError(idx, str(e))
-                results[idx] = resp
-                ckpt[f"shard_{idx}_done"] = True
-                ckpt[f"shard_{idx}_result"] = resp
-
-        # 并发跑所有分片; 某片失败 → 记已完成的, 抛出失败片
-        tasks = [infer_shard(i, s) for i, s in enumerate(shards)]
-        try:
-            await asyncio.gather(*tasks)
-        except _ShardError as e:
-            # 部分完成已写 ckpt, 返回 failed 让 runner 决定重试(续跑跳过已完成片)
-            return NodeResult(status="failed", error=f"分片 {e.idx} 失败: {e.msg}",
-                             checkpoint_data=ckpt)
+        if ckpt.get("done"):
+            result = ckpt["result"]
+        else:
+            # 合并全量数据(shards 各片合一)给 LLM 单轮吃
+            all_items: list[dict] = []
+            for shard in shards:
+                all_items.extend(shard)
+            try:
+                resp = await leaf_client.call(
+                    "llm_analyze", "infer",
+                    payload={"items": all_items, "query": query, "caliber": caliber_body,
+                             "fingerprint": fingerprint, "sources": sources},
+                    idempotency_key=f"{ctx.job_id}:{ctx.node_instance.id}",
+                )
+            except LeafCallError as e:
+                return NodeResult(status="failed", error=f"LLM 分析失败: {e}",
+                                 checkpoint_data=ckpt)
+            result = resp or {}
+            ckpt["done"] = True
+            ckpt["result"] = result
 
         return NodeResult(
             status="succeeded",
-            out_artefact_kind="partial_results",
-            out_artefact_payload={"results": results, "shard_count": len(shards),
-                                  "fingerprint": fingerprint, "variant_id": variant.get("variant_id"),
-                                  "prompt_version": variant.get("version")},
+            out_artefact_kind="analysis_result",
+            out_artefact_payload={"result": result, "query": query,
+                                  "fingerprint": fingerprint, "sources": sources,
+                                  "variant_id": variant.get("variant_id"),
+                                  "prompt_version": variant.get("version"),
+                                  "sample_count": sum(len(s) for s in shards)},
             checkpoint_data=ckpt,
-            node_snapshot={"shard_count": len(shards), "variant_id": variant.get("variant_id"),
-                          "concurrency": INFER_CONCURRENCY},
+            node_snapshot={"query": query[:60], "sample_count": sum(len(s) for s in shards),
+                          "variant_id": variant.get("variant_id"), "concurrency": "single-turn"},
         )
 
 
 @register_handler
 class AggregateHandler(NodeHandler):
-    """聚合各分片 partial_result → 归因统计(标签计数 + 主因)."""
+    """A单轮: infer 已出终结果 → 透传给 persist(不再分片聚合). 保留节点为 DAG 桥接."""
 
     kind = "aggregate"
 
     async def run(self, ctx: NodeContext) -> NodeResult:
         partial = ctx.in_artefacts[0]["payload"] if ctx.in_artefacts else {}
-        results = partial.get("results", [])
-        fingerprint = partial.get("fingerprint")
-        variant_id = partial.get("variant_id")
-        prompt_version = partial.get("prompt_version")
-
-        # 聚合标签计数
-        agg = {"logistics": 0, "quality": 0, "price": 0, "service": 0}
-        total_samples = 0
-        for r in results:
-            if not r:
-                continue
-            labels = r.get("labels", {})
-            for k, v in labels.items():
-                agg[k] = agg.get(k, 0) + v
-            total_samples += r.get("sample_count", 0)
-        main_cause = max(agg, key=agg.get) if any(agg.values()) else "unknown"
-        total = sum(agg.values()) or 1
-        breakdown = {k: {"count": v, "pct": round(v / total * 100, 1)} for k, v in agg.items()}
-
+        result = partial.get("result", {})
         return NodeResult(
             status="succeeded",
             out_artefact_kind="analysis_aggregate",
-            out_artefact_payload={"main_cause": main_cause, "breakdown": breakdown,
-                                  "sample_count": total_samples, "confidence": round(max(agg.values()) / total, 2),
-                                  "fingerprint": fingerprint, "variant_id": variant_id,
-                                  "prompt_version": prompt_version},
-            node_snapshot={"main_cause": main_cause, "sample_count": total_samples},
+            out_artefact_payload={"result": result, "query": partial.get("query"),
+                                  "fingerprint": partial.get("fingerprint"),
+                                  "sources": partial.get("sources") or [],
+                                  "variant_id": partial.get("variant_id"),
+                                  "prompt_version": partial.get("prompt_version"),
+                                  "sample_count": partial.get("sample_count", 0)},
+            node_snapshot={"sample_count": partial.get("sample_count", 0)},
         )
 
 
@@ -238,6 +258,7 @@ class PersistHandler(NodeHandler):
         variant = ctx.prompt_variant or {}
         # DAG 版本从模板取(此处简化: 用 ctx.leaf_config 或固定)
         dag_version = ctx.leaf_config.get("dag_version", 1)
+        sources = agg.get("sources") or []
 
         await AnalysisResult.aio_create(
             id=generate_id("ar_"),
@@ -249,11 +270,11 @@ class PersistHandler(NodeHandler):
             dag_template_code=ctx.leaf_config.get("dag_template_code", "analysis_v1"),
             dag_version=dag_version,
             business="analysis",
-            result_type="attribution",
+            result_type="ask",  # A单轮: 自然语言提问式分析(不再固定 attribution)
             result={
-                "main_cause": agg.get("main_cause"),
-                "breakdown": agg.get("breakdown"),
-                "confidence": agg.get("confidence"),
+                "query": agg.get("query", ""),       # 运营自然语言需求
+                "answer": agg.get("result", {}),     # LLM 分析结果(LLM决定结构)
+                "sources": sources,                   # 数据源
             },
             sample_count=agg.get("sample_count", 0),
         )

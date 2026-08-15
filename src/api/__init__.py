@@ -13,6 +13,7 @@ from src.api.analysis_api import router as analysis_router
 from src.api.job_api import router as job_router
 from src.api.prompt_api import router as prompt_router
 from src.api.trigger_api import router as trigger_router
+from src.api.upload_api import router as upload_router
 
 
 def create_api_router() -> APIRouter:
@@ -22,6 +23,7 @@ def create_api_router() -> APIRouter:
     api_router.include_router(trigger_router)
     api_router.include_router(prompt_router)
     api_router.include_router(analysis_router)
+    api_router.include_router(upload_router)
     return api_router
 
 

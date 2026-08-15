@@ -97,6 +97,19 @@ async def create_variant(code: str, req: VariantCreate) -> dict:
     return {"variant": _variant_dict(v)}
 
 
+@router.delete("/{code}/variants/{variant_id}")
+async def delete_variant(code: str, variant_id: str) -> dict:
+    """删 variant(运营清理废弃口径). 直接删, analysis_result 引用留历史不级联."""
+    p = await ps.get_prompt(code)
+    if p is None:
+        raise HTTPException(404, "prompt 不存在")
+    v = await ps.get_variant(variant_id)
+    if v is None or v.prompt_id != p.id:
+        raise HTTPException(404, "variant 不存在")
+    n = await ps.delete_variant(variant_id)
+    return {"status": "deleted", "deleted": n}
+
+
 @router.post("/{code}/variants/{variant_id}/rollout")
 async def rollout_variant(code: str, variant_id: str, req: RolloutReq) -> dict:
     """改灰度状态. canary→小流量; full→全量(并设 current_variant_id); retired→下线.

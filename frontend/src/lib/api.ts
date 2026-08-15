@@ -19,10 +19,15 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   get: <T>(p: string) => req<T>(p),
   post: <T>(p: string, body?: unknown) => req<T>(p, { method: "POST", body: JSON.stringify(body ?? {}) }),
+  del: <T>(p: string) => req<T>(p, { method: "DELETE" }),
+  // 上传文件: 不设 Content-Type, 让浏览器自带 multipart boundary
+  upload: <T>(p: string, formData: FormData) => req<T>(p, { method: "POST", body: formData }),
 };
 
 // ---- Prompt 操作 ----
 export const promptsApi = {
+  list: (kind?: string) =>
+    api.get<{ prompts: Prompt[]}>(`/api/v1/prompts${kind ? `?kind=${kind}` : ""}`),
   create: (code: string, name: string, kind: string, extra?: { geo?: string; country?: string }) =>
     api.post<{ prompt: Prompt }>("/api/v1/prompts", { code, name, kind, created_by: "ops", ...extra }),
   createVariant: (code: string, version: string, body: string, description?: string) =>
@@ -41,6 +46,32 @@ export interface VariantImage {
 export const imagesApi = {
   forVariant: (code: string, variantId: string) =>
     api.get<{ variant_id: string; images: VariantImage[]; count: number }>(`/api/v1/prompts/${code}/variants/${variantId}/images`),
+};
+
+// ---- Job 操作(试生图: 在 Prompts 详情页发起一次生图 Job, 显式指定 variant) ----
+export const jobsApi = {
+  create: (
+    template_code: string,
+    payload: Record<string, unknown>,
+    opts?: { priority?: number; prompt_variant_id?: string },
+  ) =>
+    api.post<{ job: Job; idempotent_hit: boolean }>("/api/v1/jobs", {
+      template_code,
+      payload,
+      ...opts,
+    }),
+};
+
+// ---- 图片上传(返 base64 data_url, 供生图 leaf 内嵌传大模型) ----
+export const uploadApi = {
+  image: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return api.upload<{ data_url: string; mime: string; size: number; filename: string }>(
+      "/api/v1/upload/image",
+      fd,
+    );
+  },
 };
 
 // ---- 类型(对齐后端) ----
@@ -80,15 +111,28 @@ export interface Trigger {
 }
 
 export interface Leaf {
-  id: number; code: string; kind: string; base_url: string; enabled: boolean;
+  id: number; code: string; kind: string; name: string;
+  data_source: string | null; provides: string[] | null; range_hint: string | null; content_type: string | null;
+  base_url: string; enabled: boolean;
   circuit_state: string; failure_count: number; timeout_ms: number; retry: number;
-  fallback_leaf_code: string | null;
+  fallback_leaf_code: string | null; meta: Record<string, unknown> | null;
 }
 
 export interface AnalysisResult {
   id: string; run_id: string; snapshot_fingerprint: string;
   prompt_variant_id: string; prompt_version: string | null;
   dag_template_code: string; dag_version: number | null;
-  result_type: string; result: { main_cause?: string; breakdown?: Record<string, {count: number; pct: number}>; confidence?: number };
+  result_type: string;
+  result: { query?: string; answer?: Record<string, unknown>; sources?: string[] };
   sample_count: number; created_at: string;
 }
+
+export const leavesApi = {
+  list: (kind?: string) =>
+    api.get<{ leaves: Leaf[]; count: number }>(`/api/v1/leaves${kind ? `?kind=${kind}` : ""}`),
+};
+
+export const analysisApi = {
+  run: (sources: string[], query: string, prompt_variant_id?: string) =>
+    api.post<{ job_id: string; prompt_variant_id: string }>("/api/v1/analysis/run", { sources, query, prompt_variant_id }),
+};

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Query
 from pydantic import BaseModel, Field
 
 from src.engine import dao
@@ -98,6 +98,40 @@ async def create_leaf(req: LeafCreate) -> dict[str, str]:
         fallback_leaf_code=req.fallback_leaf_code,
     )
     return {"status": "created"}
+
+
+def _leaf_dict(l) -> dict:
+    """叶子可读: name 取 meta.display_name, 缺则用 code. 数据契约字段提顶层(给运营前端直显)."""
+    meta = l.meta or {}
+    return {
+        "id": l.id, "code": l.code, "kind": l.kind,
+        "name": meta.get("display_name") or l.code,  # 可读名
+        "data_source": meta.get("data_source"),      # 从哪个 API(可读)
+        "provides": meta.get("provides"),            # 取什么数据(字段列表)
+        "range_hint": meta.get("range_hint"),        # 限制范围说明
+        "content_type": meta.get("content_type"),    # 业务类型
+        "base_url": l.base_url, "enabled": l.enabled,
+        "circuit_state": l.circuit_state, "failure_count": l.failure_count,
+        "timeout_ms": l.timeout_ms, "retry": l.retry,
+        "fallback_leaf_code": l.fallback_leaf_code, "meta": meta,
+    }
+
+
+@router.get("/leaves")
+async def list_leaves(
+    kind: Optional[str] = Query(None),
+    enabled: Optional[bool] = Query(None),
+) -> dict:
+    """列叶子(可按 kind/启用过滤). 返回 name(从 meta.display_name 提, 给运营看)."""
+    from src.database.models import LeafRegistration
+    q = LeafRegistration.select()
+    if kind:
+        q = q.where(LeafRegistration.kind == kind)
+    if enabled is not None:
+        q = q.where(LeafRegistration.enabled == enabled)
+    q = q.order_by(LeafRegistration.code.asc())
+    rows = await q.aio_execute()
+    return {"leaves": [_leaf_dict(l) for l in rows], "count": len(rows)}
 
 
 @router.post("/leaves/{code}/reset-circuit")

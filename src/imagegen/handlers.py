@@ -33,7 +33,8 @@ def _render_template(body: str, vars_: dict[str, Any]) -> str:
 
 
 def _collect_template_vars(ctx: NodeContext) -> dict[str, Any]:
-    """从 input artefact(商品数据)收模板变量."""
+    """从 input artefact(商品数据)收模板变量 + 产品/风格参考图 URL(多图生图, 决策⑦B 扩展).
+    图字段可选: 缺则降级为纯文本生图(向后兼容)."""
     src = ctx.in_artefacts[0]["payload"] if ctx.in_artefacts else {}
     return {
         "product_name": src.get("product_name", ""),
@@ -41,6 +42,8 @@ def _collect_template_vars(ctx: NodeContext) -> dict[str, Any]:
         "country": src.get("country", ""),
         "geo": src.get("geo", ""),
         "product_type": src.get("product_type", ""),
+        "product_image_url": src.get("product_image_url", ""),
+        "style_image_url": src.get("style_image_url", ""),
         **(src.get("extra_vars") or {}),
     }
 
@@ -58,6 +61,9 @@ class ExtractInfoHandler(NodeHandler):
             "category": src.get("category", "general"),
             "country": src.get("country", "US"),
             "market": src.get("geo", "global"),
+            # 透传多图 URL(多图生图: 产品图 + 风格参考图). 缺则空串, generate 按缺图降级.
+            "product_image_url": src.get("product_image_url", ""),
+            "style_image_url": src.get("style_image_url", ""),
         }
         return NodeResult(
             status="succeeded",
@@ -159,10 +165,16 @@ class GenerateImageHandler(NodeHandler):
         prompt_actual = _render_template(variant["body"], vars_)
 
         leaf_ref = ctx.leaf_config.get("leaf_ref") or "imagegen_mock"
+        # 多图生图: 产品图 + 风格参考图随 leaf payload 传(缺则不带, 走纯文本生图)
+        leaf_payload: dict[str, Any] = {"prompt": prompt_actual, "seed": (ctx.attempt or 0) * 42}
+        if vars_.get("product_image_url"):
+            leaf_payload["product_image_url"] = vars_["product_image_url"]
+        if vars_.get("style_image_url"):
+            leaf_payload["style_image_url"] = vars_["style_image_url"]
         try:
             resp = await leaf_client.call(
                 leaf_ref, ctx.leaf_config.get("action", "generate"),
-                payload={"prompt": prompt_actual, "seed": (ctx.attempt or 0) * 42},
+                payload=leaf_payload,
                 idempotency_key=f"{ctx.job_id}:{ctx.node_instance.id}:{ctx.attempt}",
             )
         except LeafCallError as e:

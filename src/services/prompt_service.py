@@ -58,6 +58,11 @@ async def get_variant(variant_id: str) -> Optional[PromptVariant]:
     return await PromptVariant.aio_get_or_none(PromptVariant.id == variant_id)
 
 
+async def delete_variant(variant_id: str) -> int:
+    """删 variant(直接删; analysis_result 引用留历史不级联). 返回删除行数."""
+    return await PromptVariant.delete().where(PromptVariant.id == variant_id).aio_execute()
+
+
 async def list_variants(prompt_id: str) -> Sequence[PromptVariant]:
     q = PromptVariant.select().where(PromptVariant.prompt_id == prompt_id)
     return await q.aio_execute()
@@ -131,7 +136,7 @@ async def record_feedback(
 
 __all__ = [
     "create_prompt", "get_prompt", "get_prompt_by_id", "list_prompts",
-    "create_variant", "get_variant", "list_variants",
+    "create_variant", "get_variant", "delete_variant", "list_variants",
     "get_full_variant", "get_canary_variant",
     "update_variant_rollout", "set_current_variant", "rollback", "record_feedback",
 ]

@@ -16,8 +16,10 @@ router = APIRouter(prefix="/api/v1/analysis", tags=["Analysis"])
 
 
 class AnalysisRunReq(BaseModel):
-    prompt_variant_id: str  # 显式指定口径 variant(决策④a)
-    data_range: Optional[dict[str, Any]] = None  # M3 mock 忽略; 真数据源用
+    prompt_variant_id: Optional[str] = None  # 口径 variant(可选, A单轮可纯靠query)
+    sources: list[str] = []  # 数据源 leaf_code 列表(运营多选); 缺则用模板默认
+    query: str = ""  # 运营自然语言需求(A单轮: LLM吃数据按query分析)
+    data_range: Optional[dict[str, Any]] = None
     trigger_source: str = "manual"
 
 
@@ -34,11 +36,15 @@ def _result_dict(r: AnalysisResult) -> dict:
 
 @router.post("/run")
 async def run_analysis(req: AnalysisRunReq) -> dict:
-    """手动触发分析(指定口径 variant). 经管道建 Job, 绑定 variant."""
+    """手动触发分析. A单轮: 运营选sources + 写query → LLM吃数据按query分析.
+    sources/query 透传 Job payload; snapshot 多源fetch; infer 用query+数据调LLM."""
+    payload: dict[str, Any] = {"data_range": req.data_range or {}, "query": req.query}
+    if req.sources:
+        payload["sources"] = req.sources
     ctx = PipelineContext(
         trigger_source=req.trigger_source,
         template_code="analysis_v1",
-        input_payload={"data_range": req.data_range or {}},
+        input_payload=payload,
         prompt_variant_id_explicit=req.prompt_variant_id,
     )
     try:

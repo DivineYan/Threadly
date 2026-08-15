@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useState, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Columns2, ExternalLink, Eye, GitFork, Image as ImageIcon, LoaderCircle, Plus, Scale, Send, Undo2, X } from "lucide-react";
+import { ArrowLeft, Columns2, ExternalLink, Eye, GitFork, Image as ImageIcon, LoaderCircle, Plus, Scale, Send, Sparkles, Undo2, UploadCloud, X } from "lucide-react";
 import { AppShell } from "../components/AppShell";
 import { Card, CardHeader, Button, StatusBadge, Empty, Table, Th, Td, Tr, Input, Label, fmtTime } from "../components/ui";
-import { api, promptsApi, imagesApi, type Prompt, type PromptVariant, type VariantImage } from "../lib/api";
+import { api, promptsApi, imagesApi, jobsApi, uploadApi, type Prompt, type PromptVariant, type VariantImage } from "../lib/api";
 import { clsx } from "clsx";
 
 export function Prompts() {
@@ -13,15 +13,12 @@ export function Prompts() {
     queryKey: ["prompts"],
     queryFn: () => api.get<{ prompts: Prompt[] }>("/api/v1/prompts"),
   });
-  const list = prompts?.prompts ?? [];
-
-  if (showNewPrompt) {
-    return <NewPromptForm onBack={() => setShowNewPrompt(false)} onCreated={(code) => { setShowNewPrompt(false); setSelCode(code); }} />;
-  }
+  // 本页专管生图 prompt(kind 以 image_ 开头), 分析口径挪到 Analysis 页
+  const list = (prompts?.prompts ?? []).filter((p) => p.kind.startsWith("image_"));
 
   if (!selCode) {
     return (
-      <AppShell title="Prompts" subtitle="Version management & grayscale rollout">
+      <AppShell title="Prompts" subtitle="Image prompt versioning & grayscale rollout">
         <div className="flex justify-end mb-4">
           <Button variant="primary" onClick={() => setShowNewPrompt(true)}>
             <Plus size={14} strokeWidth={1.5} /> New Prompt
@@ -46,6 +43,12 @@ export function Prompts() {
             </Table>
           )}
         </Card>
+        {showNewPrompt && (
+          <NewPromptForm
+            onClose={() => setShowNewPrompt(false)}
+            onCreated={(code) => { setShowNewPrompt(false); setSelCode(code); }}
+          />
+        )}
       </AppShell>
     );
   }
@@ -54,7 +57,7 @@ export function Prompts() {
 }
 
 // ---- 新建 Prompt 表单 ----
-function NewPromptForm({ onBack, onCreated }: { onBack: () => void; onCreated: (code: string) => void }) {
+function NewPromptForm({ onClose, onCreated }: { onClose: () => void; onCreated: (code: string) => void }) {
   const [code, setCode] = useState("");
   const [name, setName] = useState("");
   const [kind, setKind] = useState("image_positive");
@@ -67,9 +70,17 @@ function NewPromptForm({ onBack, onCreated }: { onBack: () => void; onCreated: (
   });
 
   return (
-    <AppShell title="New Prompt" subtitle="Register a prompt code">
-      <Button variant="text" onClick={onBack} className="mb-4"><ArrowLeft size={14} strokeWidth={1.5} /> Back</Button>
-      <Card className="max-w-lg">
+    <>
+      <div className="fixed inset-0 z-40 bg-ink/15" onClick={onClose} />
+      <section className="fixed z-50 inset-x-4 top-[8vh] mx-auto w-full max-w-xl max-h-[84vh] overflow-y-auto bg-surface border border-line rounded-[6px] shadow-sm"
+        role="dialog" aria-modal="true" aria-labelledby="new-prompt-title">
+        <div className="h-14 px-6 border-b border-line flex items-center justify-between">
+          <div>
+            <h2 id="new-prompt-title" className="text-[15px] font-semibold">New Prompt</h2>
+            <p className="text-xs text-ink-soft mt-0.5">Register a prompt code</p>
+          </div>
+          <button onClick={onClose} aria-label="Close new prompt form" className="text-ink-faint hover:text-ink transition-base"><X size={18} strokeWidth={1.5} /></button>
+        </div>
         <div className="p-6 space-y-4">
           <div>
             <Label>Code</Label>
@@ -97,11 +108,11 @@ function NewPromptForm({ onBack, onCreated }: { onBack: () => void; onCreated: (
             <Button variant="primary" onClick={() => mut.mutate()} disabled={!code || !name}>
               <Send size={14} strokeWidth={1.5} /> Create
             </Button>
-            <Button variant="text" onClick={onBack}>Cancel</Button>
+            <Button variant="text" onClick={onClose}>Cancel</Button>
           </div>
         </div>
-      </Card>
-    </AppShell>
+      </section>
+    </>
   );
 }
 
@@ -110,6 +121,7 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
   const qc = useQueryClient();
   const [showNewVariant, setShowNewVariant] = useState(false);
   const [viewImagesFor, setViewImagesFor] = useState<PromptVariant | null>(null);
+  const [tryGenFor, setTryGenFor] = useState<PromptVariant | null>(null);
   const { data } = useQuery({
     queryKey: ["prompt", code],
     queryFn: () => api.get<{ prompt: Prompt; variants: PromptVariant[] }>(`/api/v1/prompts/${code}`),
@@ -157,7 +169,7 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
         {variants.length === 0 ? <Empty text="No variants yet — create one" /> : (
           <Table>
             <thead>
-              <tr><Th>Version</Th><Th>Status</Th><Th>Traffic</Th><Th>Description</Th><Th>Metrics</Th><Th>Actions</Th><Th>Images</Th></tr>
+              <tr><Th>Version</Th><Th>Status</Th><Th>Traffic</Th><Th>Description</Th><Th>Metrics</Th><Th>Actions</Th><Th>Try / Images</Th></tr>
             </thead>
             <tbody>
               {variants.map((v) => (
@@ -173,12 +185,21 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
                     <VariantActions code={code} variant={v} />
                   </Td>
                   <Td>
-                    <button
-                      onClick={() => setViewImagesFor(v)}
-                      className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-ink-soft border border-line hover:bg-surface-alt hover:text-ink flex items-center gap-1"
-                    >
-                      <ImageIcon size={12} strokeWidth={1.5} /> Images
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => setTryGenFor(v)}
+                        className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-accent border border-accent/40 hover:bg-accent-soft flex items-center gap-1"
+                        title="试生图: 用该 variant 发起一次生图"
+                      >
+                        <Sparkles size={12} strokeWidth={1.5} /> Try Gen
+                      </button>
+                      <button
+                        onClick={() => setViewImagesFor(v)}
+                        className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-ink-soft border border-line hover:bg-surface-alt hover:text-ink flex items-center gap-1"
+                      >
+                        <ImageIcon size={12} strokeWidth={1.5} /> Images
+                      </button>
+                    </div>
                   </Td>
                 </Tr>
               ))}
@@ -197,6 +218,9 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
           variants={variants}
           onClose={() => setViewImagesFor(null)}
         />
+      )}
+      {tryGenFor && (
+        <TryGenDrawer variant={tryGenFor} onClose={() => setTryGenFor(null)} />
       )}
     </AppShell>
   );
@@ -330,6 +354,145 @@ function ImageLightbox({ image, onClose }: { image: VariantImage; onClose: () =>
         <div className="grid md:grid-cols-[minmax(0,1fr)_260px]"><div className="bg-canvas flex items-center justify-center"><img src={image.url} alt="Generated product visual" className="max-h-[70vh] w-auto object-contain" /></div><div className="p-5 border-t md:border-t-0 md:border-l border-line space-y-4"><div><p className="meta-label mb-1">Created</p><p className="text-sm text-ink">{fmtTime(image.created_at)}</p></div><div><p className="meta-label mb-1">Prompt</p><p className="text-xs text-ink-soft leading-relaxed break-words">{image.prompt_actual || "Unavailable"}</p></div><div><p className="meta-label mb-1">Workflow</p><p className="mono text-xs text-ink-soft break-all">{image.job_id}</p></div>{image.shadow && <p className="text-xs text-ink-soft border border-line rounded-[4px] p-2">Shadow output: recorded for comparison and not published.</p>}<a href={image.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-xs font-medium text-accent hover:text-ink transition-base"><ExternalLink size={13} strokeWidth={1.5} /> Open original</a></div></div>
       </article>
     </div>
+  );
+}
+
+// ---- 图片上传(拖拽/选择 → 上传 → 回填 base64 data_url). 图随生图请求内嵌传大模型 ----
+function ImageUpload({ value, onChange, optional }: { value: string; onChange: (v: string) => void; optional?: boolean }) {
+  const [uploading, setUploading] = useState(false);
+  const [err, setErr] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const handleFile = async (file: File) => {
+    setErr("");
+    setUploading(true);
+    try {
+      const res = await uploadApi.image(file);
+      onChange(res.data_url);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  if (value) {
+    return (
+      <div className="flex items-center gap-3">
+        <img src={value} alt="preview" className="w-16 h-16 rounded-[4px] object-cover border border-line" />
+        <div className="flex-1 min-w-0">
+          <p className="text-xs text-ink-soft truncate">已就绪</p>
+          <button onClick={() => onChange("")} className="text-[11px] text-err hover:underline mt-1">移除</button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={() => inputRef.current?.click()}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) handleFile(f); }}
+        className="w-full h-20 rounded-[4px] border border-dashed border-line-strong bg-canvas hover:bg-surface-alt transition-base flex flex-col items-center justify-center text-ink-faint"
+      >
+        {uploading ? <LoaderCircle size={16} strokeWidth={1.5} className="animate-spin" /> : <UploadCloud size={16} strokeWidth={1.5} />}
+        <span className="text-xs mt-1">{uploading ? "上传中..." : optional ? "点击或拖拽上传(可选)" : "点击或拖拽上传"}</span>
+      </button>
+      <input ref={inputRef} type="file" accept="image/jpeg,image/png,image/webp" className="hidden"
+        onChange={(e) => { const f = e.target.files?.[0]; if (f) handleFile(f); e.target.value = ""; }} />
+      {err && <p className="text-xs text-err mt-1">{err}</p>}
+    </div>
+  );
+}
+
+// ---- 试生图抽屉(运营基于某 variant 发起一次生图 Job, 显式指定 variant 不走灰度) ----
+function TryGenDrawer({ variant, onClose }: { variant: PromptVariant; onClose: () => void }) {
+  const [productName, setProductName] = useState("");
+  const [category, setCategory] = useState("");
+  const [country, setCountry] = useState("US");
+  const [productImage, setProductImage] = useState(""); // base64 data_url(上传后填)
+  const [styleImage, setStyleImage] = useState("");
+  const [error, setError] = useState("");
+  const [jobId, setJobId] = useState<string | null>(null);
+  const mut = useMutation({
+    mutationFn: () => jobsApi.create(
+      "image_gen_v1",
+      {
+        product_name: productName,
+        category,
+        country,
+        ...(productImage ? { product_image_url: productImage } : {}),
+        ...(styleImage ? { style_image_url: styleImage } : {}),
+      },
+      { prompt_variant_id: variant.id },
+    ),
+    onSuccess: (data) => setJobId(data.job.id),
+    onError: (e: Error) => setError(e.message),
+  });
+
+  return (
+    <>
+      <div className="fixed inset-0 bg-ink/10 transition-base" onClick={onClose} />
+      <div className="fixed right-0 top-0 h-full w-[520px] bg-surface border-l border-line shadow-sm overflow-y-auto"
+           style={{ animation: "slideIn 200ms ease-out" }}>
+        <div className="h-14 px-6 border-b border-line flex items-center justify-between">
+          <div>
+            <span className="text-[15px] font-semibold">Try Generate</span>
+            <p className="text-xs text-ink-soft mt-0.5">用 variant <span className="mono">{variant.version}</span> 发起一次生图</p>
+          </div>
+          <button onClick={onClose} className="text-ink-faint hover:text-ink transition-base"><X size={18} strokeWidth={1.5} /></button>
+        </div>
+        <div className="p-6 space-y-5">
+          {/* prompt 模板预览(只读) */}
+          <div>
+            <Label>Prompt Template (this variant)</Label>
+            <pre className="w-full p-3 rounded-[4px] border border-line bg-canvas text-xs text-ink-soft mono whitespace-pre-wrap break-words max-h-32 overflow-y-auto">{variant.body}</pre>
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <Label>Product Name</Label>
+              <Input value={productName} onChange={(e) => setProductName(e.target.value)} placeholder="Wireless Earbuds" className="w-full" />
+            </div>
+            <div>
+              <Label>Category</Label>
+              <Input value={category} onChange={(e) => setCategory(e.target.value)} placeholder="electronics" className="w-full" />
+            </div>
+            <div>
+              <Label>Country</Label>
+              <Input value={country} onChange={(e) => setCountry(e.target.value)} placeholder="US" className="w-full" />
+            </div>
+          </div>
+          <div>
+            <Label>Product Image</Label>
+            <ImageUpload value={productImage} onChange={setProductImage} />
+            <p className="text-xs text-ink-faint mt-1">产品参考图(白底/原图). 留空则纯文本生图.</p>
+          </div>
+          <div>
+            <Label>Style Image</Label>
+            <ImageUpload value={styleImage} onChange={setStyleImage} optional />
+            <p className="text-xs text-ink-faint mt-1">风格/场景参考图. 可选.</p>
+          </div>
+          {error && <p className="text-xs text-err">{error}</p>}
+          {jobId && (
+            <div className="p-3 bg-ok/5 border-l-2 border-ok/40 rounded-r-[4px]">
+              <p className="meta-label text-ok mb-1">Job created</p>
+              <p className="mono text-xs text-ink-soft break-all">{jobId}</p>
+              <p className="text-xs text-ink-faint mt-1">到 Jobs 页查看执行轨迹, 完成后回 Images 看生成结果.</p>
+            </div>
+          )}
+          <div className="flex gap-2 pt-2">
+            <Button variant="primary" onClick={() => mut.mutate()} disabled={!productName || mut.isPending}>
+              {mut.isPending ? <LoaderCircle size={14} strokeWidth={1.5} className="animate-spin" /> : <Send size={14} strokeWidth={1.5} />}
+              {jobId ? "Regenerate" : "Generate"}
+            </Button>
+            <Button variant="text" onClick={onClose}>Close</Button>
+          </div>
+        </div>
+        <style>{`@keyframes slideIn { from { transform: translateX(20px); opacity: 0 } to { transform: translateX(0); opacity: 1 } }`}</style>
+      </div>
+    </>
   );
 }
 

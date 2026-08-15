@@ -260,6 +260,32 @@ class AnalysisResult(OpsBaseModel):
         )
 
 
+class Comment(OpsBaseModel):
+    """评论表(多源归一: 各评论源 adapter 拉取后落库于此).
+
+    每条评论带 content_type(adapter 补的业务类型: review/qa/ticket...),
+    供分析链路按类型分流. source 记来源adapter(shopee_review/yotpo/...).
+    """
+
+    id = AutoField()
+    source = CharField(max_length=64, index=True)  # adapter 叶子 code, 如 shopee_review
+    external_id = CharField(max_length=128, index=True)  # 源侧 ID(去重用)
+    content_type = CharField(max_length=32, default="review")  # adapter 补的业务类型
+    product_ref = CharField(max_length=128, null=True)  # 商品标识(SKU/product_id)
+    text = TextField()
+    rating = SmallIntegerField(null=True)
+    is_verified = BooleanField(default=False)
+    raw = BinaryJSONField(null=True)  # 源原始数据(留底), 归一字段在上面
+    fetched_at = DateTimeField(default=datetime.now(timezone.utc))
+
+    class Meta:
+        table_name = "comments"
+        indexes = (
+            (("source", "external_id"), True),  # 跨源去重唯一键
+            (("content_type",), False),
+        )
+
+
 class SchemaVersion(AioModel):
     """迁移版本账本(给 migrate_runner 用, 与业务无关)."""
 
@@ -340,6 +366,7 @@ __all__ = [
     "Prompt",
     "PromptVariant",
     "AnalysisResult",
+    "Comment",
     "SchemaVersion",
     "LeafRegistration",
     "SensitiveKeyword",

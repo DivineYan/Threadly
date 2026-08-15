@@ -72,7 +72,9 @@ class LeafClient:
             raise LeafCallError(f"叶子 {leaf_code} 熔断中(fail-fast)")
 
         # LEAF_MOCK: 不真发 HTTP, 按 action 返回 mock 数据. 仍记 success 保持熔断器正常.
-        if os.getenv("LEAF_MOCK", "").lower() in ("1", "true", "yes"):
+        # 但已配真实 base_url(非 localhost 黑洞)的叶子不拦 → 让真 adapter(如 review 源)走真.
+        is_blackhole = (reg.base_url or "").startswith("http://localhost:9")
+        if os.getenv("LEAF_MOCK", "").lower() in ("1", "true", "yes") and is_blackhole:
             breaker.record_success()
             await _persist_breaker(leaf_code, breaker)
             return _mock_response(leaf_code, action, payload, idempotency_key)
@@ -131,10 +133,11 @@ def _mock_response(
         return {"image_url": image_url(filename), "seed": seed, "request_id": idem_key,
                 "filename": filename}
     if action == "infer" or leaf_code.startswith("llm"):
-        # M3 mock LLM: 按 prompt + 文本简单归类, 返回假归因标签
-        # 真实接 LLM API 留后期; 这里据文本关键词给倾向性结论
-        texts = (payload or {}).get("texts", [])
-        prompt = (payload or {}).get("prompt", "")
+        # A单轮 mock LLM: 收 items + query → 假装按 query 分析给结果(走通骨架, 真接换真LLM)
+        items = (payload or {}).get("items") or (payload or {}).get("texts") or []
+        query = (payload or {}).get("query", "")
+        texts = [d.get("text", "") if isinstance(d, dict) else str(d) for d in items]
+        # mock: 按关键词粗分类(真LLM会按query自由分析, 这里仅骨架)
         cats = {"logistics": 0, "quality": 0, "price": 0, "service": 0}
         for t in texts:
             tl = (t or "").lower()
@@ -147,8 +150,14 @@ def _mock_response(
             else:
                 cats["service"] += 1
         main = max(cats, key=cats.get) if any(cats.values()) else "service"
-        return {"labels": cats, "main_cause": main, "sample_count": len(texts),
-                "prompt_hash": hashlib.sha256(prompt.encode()).hexdigest()[:8]}
+        total = sum(cats.values()) or 1
+        return {
+            "summary": f"[mock LLM] 针对「{query[:40]}」分析 {len(texts)} 条数据, 主因倾向: {main}",
+            "labels": cats, "main_cause": main,
+            "breakdown": {k: {"count": v, "pct": round(v / total * 100, 1)} for k, v in cats.items()},
+            "sample_count": len(texts),
+            "mock": True,  # 标记: 真接 LLM 后此字段消失
+        }
     if action == "create_waybill" or leaf_code.startswith("logistics"):
         # 运单号 = idem_key 末 8 位, 保证同节点同重试返回同一运单(幂等)
         wb = (idem_key or "mock")[-8:]

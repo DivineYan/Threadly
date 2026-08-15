@@ -1,7 +1,8 @@
 """履约 DAG 的 6 个节点 handler(M1 业务实现).
 
 幂等方案(②): 有副作用的节点(logistics/echoback/split)先查 ctx.checkpoint_data,
-有已完成结果直接返回 succeeded; 调叶子带 idempotency_key=f"{job_id}:{ni_id}:{attempt}".
+有已完成结果直接返回 succeeded; 调叶子带幂等键 = f"{job_id}:{node_id}"
+(绑定业务身份, 跨 attempt/fallback 承运商稳定, 见 _idem_key).
 纯读/纯算的(sync/compliance/reconcile)天然幂等, 无副作用.
 M1 叶子调用用 leaf_client, 真叶子 API 未接时 mock 返回(便于联调).
 """
@@ -17,8 +18,16 @@ from src.leaf.client import LeafCallError, leaf_client
 
 
 def _idem_key(ctx: NodeContext) -> str:
-    """叶子幂等键: 同一节点同一次重试不变, 叶子侧据此防重复副作用."""
-    return f"{ctx.job_id}:{ctx.node_instance.id}:{ctx.attempt}"
+    """叶子幂等键: 绑定「作业 + 节点业务身份」, 与 attempt / 尝试次数无关.
+
+    fallback 切承运商 / 重试新建 NodeInstance 时, job_id + node_id 保持不变,
+    key 也保持不变 → 同一张单在 A/B 承运商、第 1/2 次尝试都回到同一把运单,
+    叶子侧据此防重复副作用(不重复下单/不重复锁库存).
+
+    若模板把同一 node_id 设计成多次独立副作用(rmi_set / 循环), 需在此追加
+    业务粒度维度(如 iteration), 避免 key 撞车——见 SplitHandler 注意事项.
+    """
+    return f"{ctx.job_id}:{ctx.node_id}"
 
 
 @register_handler
@@ -70,24 +79,47 @@ class SplitHandler(NodeHandler):
     kind = "split"
 
     async def run(self, ctx: NodeContext) -> NodeResult:
-        # 幂等: 已拆过?
-        if ctx.checkpoint_data.get("split_done"):
+        # 幂等: 已拆过(含 splitpoint)? 只回放 out_artefact, 不重复锁库存.
+        ckpt = ctx.checkpoint_data
+        if ckpt.get("split_done"):
             return NodeResult(
                 status="succeeded",
                 out_artefact_kind="split_result",
-                out_artefact_payload=ctx.checkpoint_data["split_result"],
-                node_snapshot={"from_checkpoint": True},
+                out_artefact_payload=ckpt["split_result"],
+                node_snapshot={"from_checkpoint": True, "idem_replay": True},
             )
-        order = ctx.in_artefacts[0]["payload"] if ctx.in_artefacts else {}
-        # M1 简化: 单仓不拆, 直接产 split_result
-        split = {"sub_orders": [{**order, "warehouse": "wh_1"}], "lock_id": f"lk_{order.get('order_id')}"}
+        split = {"sub_orders": [{**self._extract_order(ctx), "warehouse": "wh_1"}]}
+
+        # 副作用: 锁库存. 先落账、再提交, 幂等键按业务身份绑定(与 attempt 无关).
+        # 叶子侧若已锁过(key 相同), 应返回既有 lock_id(不重复锁).
+        leaf_ref = ctx.leaf_config.get("leaf_ref") or ctx.node_instance.leaf_ref or "inventory_api"
+        try:
+            resp = await leaf_client.call(
+                leaf_ref, ctx.leaf_config.get("action", "lock"),
+                payload={"sub_orders": split["sub_orders"]},
+                idempotency_key=_idem_key(ctx),
+            )
+            lock_id = resp.get("lock_id")
+        except LeafCallError as e:
+            return NodeResult(status="failed", error=str(e), checkpoint_data=ctx.checkpoint_data)
+        split["lock_id"] = lock_id or f"lk_{ctx.job_id}"
+
         return NodeResult(
             status="succeeded",
             out_artefact_kind="split_result",
             out_artefact_payload=split,
-            checkpoint_data={"split_done": True, "split_result": split, "lock_id": split["lock_id"]},
-            node_snapshot={"warehouse": "wh_1", "sub_count": 1},
+            checkpoint_data={
+                **ckpt, "split_done": True, "split_result": split, "lock_id": split["lock_id"],
+            },
+            node_snapshot={"warehouse": "wh_1", "sub_count": 1, "lock_id": split["lock_id"]},
         )
+
+    @staticmethod
+    def _extract_order(ctx: NodeContext) -> dict:
+        for a in ctx.in_artefacts:
+            if a.get("payload"):
+                return a["payload"]
+        return {}
 
 
 @register_handler
@@ -105,7 +137,7 @@ class LogisticsHandler(NodeHandler):
                 out_artefact_kind="waybill",
                 out_artefact_payload={"waybill_no": ctx.checkpoint_data["waybill_no"]},
                 checkpoint_data=ctx.checkpoint_data,
-                node_snapshot={"waybill_no": ctx.checkpoint_data["waybill_no"], "from_checkpoint": True},
+                node_snapshot={"waybill_no": ctx.checkpoint_data["waybill_no"], "from_checkpoint": True, "idem_replay": True},
             )
         split = ctx.in_artefacts[0]["payload"] if ctx.in_artefacts else {}
         leaf_ref = ctx.leaf_config.get("leaf_ref") or ctx.node_instance.leaf_ref
@@ -137,7 +169,7 @@ class EchobackHandler(NodeHandler):
 
     async def run(self, ctx: NodeContext) -> NodeResult:
         if ctx.checkpoint_data.get("echoed"):
-            return NodeResult(status="succeeded", node_snapshot={"from_checkpoint": True},
+            return NodeResult(status="succeeded", node_snapshot={"from_checkpoint": True, "idem_replay": True},
                               checkpoint_data=ctx.checkpoint_data)
         # input: waybill artefact
         waybill = ctx.in_artefacts[0]["payload"] if ctx.in_artefacts else {}
