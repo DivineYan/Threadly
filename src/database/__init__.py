@@ -69,6 +69,7 @@ class DatabaseManager:
         for name in selected:
             database = self._init_database(name, database_settings[name])
             database_proxies[name].initialize(database)
+        log.info("database pools {}", self.pool_snapshot())
 
     def _init_database(
         self, name: str, db_settings: DatabaseSettings
@@ -119,6 +120,23 @@ class DatabaseManager:
 
     def get_guardrail_database(self) -> peewee_async.PostgresqlDatabase:
         return self.get_database("guardrail")
+
+    def pool_snapshot(self) -> dict[str, dict[str, int | bool | None]]:
+        snapshot: dict[str, dict[str, int | bool | None]] = {}
+        for name, database in self._databases.items():
+            params = getattr(database, "pool_params", {})
+            backend = getattr(database, "pool_backend", None)
+            pool = getattr(backend, "pool", None)
+            used = getattr(pool, "_used", None)
+            free = getattr(pool, "_free", None)
+            snapshot[name] = {
+                "min_size": params.get("minsize"),
+                "max_size": params.get("maxsize"),
+                "connected": bool(getattr(backend, "is_connected", False)),
+                "used": len(used) if used is not None else None,
+                "free": len(free) if free is not None else None,
+            }
+        return snapshot
 
     async def close_all(self) -> None:
         for name, database in self._databases.items():
