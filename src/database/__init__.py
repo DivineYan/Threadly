@@ -64,6 +64,10 @@ class DatabaseManager:
             password=db_settings.password,
             host=db_settings.host,
             port=db_settings.port,
+            pool_params={
+                "minsize": db_settings.pool_min_size,
+                "maxsize": db_settings.pool_max_size,
+            },
         )
         try:
             database.connect()
@@ -75,13 +79,17 @@ class DatabaseManager:
                 password=db_settings.password,
                 host=db_settings.host,
                 port=db_settings.port,
+                pool_params={"minsize": 1, "maxsize": 1},
             )
-            temp_db.connect()
-            temp_db.set_allow_sync(True)
-            temp_db.execute_sql(f'''CREATE DATABASE "{db_settings.name}"''')
-            log.info("Create database {}", db_settings.name)
-            temp_db.close()
+            try:
+                temp_db.connect()
+                temp_db.set_allow_sync(True)
+                temp_db.execute_sql(f'''CREATE DATABASE "{db_settings.name}"''')
+                log.info("Create database {}", db_settings.name)
+            finally:
+                temp_db.close()
             database.connect()
+        database.close()
         database.set_allow_sync(False)
         self._databases[name] = database
         return database

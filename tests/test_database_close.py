@@ -16,11 +16,15 @@ def test_database_manager_closes_async_connection_pools():
 
     async def scenario():
         manager = DatabaseManager()
-        database = FakeDatabase()
-        manager._databases["ops"] = database
+        first = FakeDatabase()
+        second = FakeDatabase()
+        manager._databases["ops"] = first
+        manager._databases["guardrail"] = second
 
         await manager.close_all()
 
-        assert database.closed is True
+        assert first.closed is True
+        assert second.closed is True
+        assert manager._databases == {}
 
     asyncio.run(scenario())
