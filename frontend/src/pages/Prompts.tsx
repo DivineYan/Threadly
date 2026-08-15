@@ -1,9 +1,9 @@
 import { useState, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Columns2, ExternalLink, Eye, GitFork, Image as ImageIcon, LoaderCircle, Plus, Scale, Send, Sparkles, Undo2, UploadCloud, X } from "lucide-react";
+import { ArrowLeft, Columns2, ExternalLink, Eye, GitFork, Image as ImageIcon, LoaderCircle, Play, Plus, Scale, Send, Sparkles, Undo2, UploadCloud, X } from "lucide-react";
 import { AppShell } from "../components/AppShell";
 import { Card, CardHeader, Button, StatusBadge, Empty, Table, Th, Td, Tr, Input, Label, fmtTime } from "../components/ui";
-import { api, promptsApi, imagesApi, jobsApi, uploadApi, type Prompt, type PromptVariant, type VariantImage } from "../lib/api";
+import { api, promptsApi, imagesApi, jobsApi, uploadApi, productsApi, experimentsApi, type ExperimentDetail, type Product, type Prompt, type PromptVariant, type VariantImage } from "../lib/api";
 import { clsx } from "clsx";
 
 export function Prompts() {
@@ -122,6 +122,8 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
   const [showNewVariant, setShowNewVariant] = useState(false);
   const [viewImagesFor, setViewImagesFor] = useState<PromptVariant | null>(null);
   const [tryGenFor, setTryGenFor] = useState<PromptVariant | null>(null);
+  const [showExperiment, setShowExperiment] = useState(false);
+  const [experiment, setExperiment] = useState<ExperimentDetail | null>(null);
   const { data } = useQuery({
     queryKey: ["prompt", code],
     queryFn: () => api.get<{ prompt: Prompt; variants: PromptVariant[] }>(`/api/v1/prompts/${code}`),
@@ -140,9 +142,7 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
     <AppShell title={`Prompts / ${code}`} subtitle="Grayscale rollout & version control">
       <div className="flex items-center justify-between mb-4">
         <Button variant="text" onClick={onBack}><ArrowLeft size={14} strokeWidth={1.5} /> Back to catalog</Button>
-        <Button variant="primary" onClick={() => setShowNewVariant(true)}>
-          <Plus size={14} strokeWidth={1.5} /> New Variant
-        </Button>
+        <div className="flex gap-2"><Button variant="ghost" onClick={() => setShowExperiment(true)}><Play size={14} strokeWidth={1.5} /> Start experiment</Button><Button variant="primary" onClick={() => setShowNewVariant(true)}><Plus size={14} strokeWidth={1.5} /> New Variant</Button></div>
       </div>
 
       {/* 灰度控制面板 */}
@@ -162,6 +162,8 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
           <RoleCard role="Shadow" icon={Eye} variant={shadow} />
         </div>
       </Card>
+
+      {experiment && <ExperimentSummary experiment={experiment} />}
 
       {/* 版本列表 + 发布操作 */}
       <Card>
@@ -222,6 +224,7 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
       {tryGenFor && (
         <TryGenDrawer variant={tryGenFor} onClose={() => setTryGenFor(null)} />
       )}
+      {showExperiment && <ExperimentDrawer code={code} variants={variants} onClose={() => setShowExperiment(false)} onCreated={(value) => { setExperiment(value); setShowExperiment(false); }} />}
     </AppShell>
   );
 }
@@ -585,4 +588,25 @@ function RoleCard({ role, icon: Icon, variant, accent }: { role: string; icon: t
       )}
     </div>
   );
+}
+
+function ExperimentSummary({ experiment }: { experiment: ExperimentDetail }) {
+  const progress = Object.entries(experiment.progress);
+  return <Card className="mt-6"><CardHeader title="Experiment run" meta={experiment.name} action={<StatusBadge status={experiment.status} />} /><div className="p-6 grid gap-5 md:grid-cols-[1fr_280px]"><div><p className="meta-label mb-3">Split</p><div className="flex gap-2">{experiment.arms.map((arm) => <span key={arm.name} className="border border-line rounded-[4px] px-3 py-2 text-sm"><span className="mono font-medium">{arm.name}</span><span className="text-ink-soft"> · {arm.percent}%</span></span>)}</div></div><div><p className="meta-label mb-3">Generation progress</p><div className="flex flex-wrap gap-x-4 gap-y-2 text-sm">{progress.map(([state, count]) => <span key={state} className="text-ink-soft"><b className="text-ink tabular-nums">{count}</b> {state}</span>)}</div></div></div></Card>;
+}
+
+function ExperimentDrawer({ code, variants, onClose, onCreated }: { code: string; variants: PromptVariant[]; onClose: () => void; onCreated: (experiment: ExperimentDetail) => void }) {
+  const [name, setName] = useState("");
+  const [mode, setMode] = useState<"ab" | "full">("ab");
+  const [firstId, setFirstId] = useState(variants[0]?.id ?? "");
+  const [secondId, setSecondId] = useState(variants[1]?.id ?? "");
+  const [firstWeight, setFirstWeight] = useState(50);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [error, setError] = useState("");
+  const { data } = useQuery({ queryKey: ["products", "experiment"], queryFn: productsApi.list });
+  const products = data?.products ?? [];
+  const validSplit = mode === "full" || firstWeight > 0 && firstWeight < 100 && firstId !== secondId;
+  const mutation = useMutation({ mutationFn: () => experimentsApi.create(code, { name, mode, product_ids: selected, arms: mode === "full" ? [{ name: "Full", variant_id: firstId, percent: 100 }] : [{ name: "V1", variant_id: firstId, percent: firstWeight }, { name: "V2", variant_id: secondId, percent: 100 - firstWeight }] }), onSuccess: ({ experiment }) => onCreated(experiment), onError: (e: Error) => setError(e.message) });
+  const toggle = (id: string) => setSelected((current) => current.includes(id) ? current.filter((value) => value !== id) : [...current, id]);
+  return <><div className="fixed inset-0 z-40 bg-ink/15" onClick={onClose} /><aside className="fixed z-50 right-0 top-0 h-full w-full max-w-[560px] bg-surface border-l border-line shadow-sm overflow-y-auto"><div className="h-14 px-6 border-b border-line flex items-center justify-between"><div><p className="text-[15px] font-semibold">Start experiment</p><p className="text-xs text-ink-soft mt-0.5">Freeze products, split variants, then create jobs.</p></div><button onClick={onClose} aria-label="Close experiment" className="text-ink-faint hover:text-ink"><X size={18} /></button></div><div className="p-6 space-y-5"><div><Label>Experiment name</Label><Input value={name} onChange={(e) => setName(e.target.value)} placeholder="US accessory image test" className="w-full" /></div><div><Label>Mode</Label><div className="flex gap-2"><Button variant={mode === "ab" ? "primary" : "ghost"} onClick={() => setMode("ab")}>A/B split</Button><Button variant={mode === "full" ? "primary" : "ghost"} onClick={() => setMode("full")}>Full rollout</Button></div></div><div className="grid grid-cols-2 gap-3"><div><Label>{mode === "ab" ? "V1" : "Variant"}</Label><select value={firstId} onChange={(e) => setFirstId(e.target.value)} className="w-full h-8 px-2 border border-line-strong rounded-[4px] bg-surface text-sm">{variants.map((v) => <option key={v.id} value={v.id}>{v.version}</option>)}</select></div>{mode === "ab" && <div><Label>V1 traffic</Label><Input type="number" min={1} max={99} value={firstWeight} onChange={(e) => setFirstWeight(Number(e.target.value))} className="w-full" /></div>}</div>{mode === "ab" && <div className="grid grid-cols-2 gap-3"><div><Label>V2</Label><select value={secondId} onChange={(e) => setSecondId(e.target.value)} className="w-full h-8 px-2 border border-line-strong rounded-[4px] bg-surface text-sm">{variants.map((v) => <option key={v.id} value={v.id}>{v.version}</option>)}</select></div><div><Label>V2 traffic</Label><div className="h-8 px-3 flex items-center border border-line rounded-[4px] text-sm text-ink-soft">{100 - firstWeight}%</div></div></div>}<div><Label>Products ({selected.length} selected)</Label><div className="max-h-52 overflow-y-auto border border-line rounded-[4px]">{products.length === 0 ? <p className="p-4 text-sm text-ink-faint">Import products first.</p> : products.map((product: Product) => <label key={product.id} className="flex items-center gap-3 px-3 h-10 border-b border-line last:border-0 cursor-pointer hover:bg-surface-alt"><input type="checkbox" checked={selected.includes(product.id)} onChange={() => toggle(product.id)} /><span className="mono text-xs">{product.sku}</span><span className="text-sm truncate">{product.name}</span></label>)}</div></div>{!validSplit && <p className="text-xs text-err">A/B traffic must total 100% and use two different variants.</p>}{error && <p className="text-xs text-err">{error}</p>}<div className="flex gap-2 pt-2"><Button variant="primary" disabled={!name || !selected.length || !validSplit || mutation.isPending} onClick={() => mutation.mutate()}>{mutation.isPending ? <LoaderCircle size={14} className="animate-spin" /> : <Play size={14} />}Start experiment</Button><Button variant="text" onClick={onClose}>Cancel</Button></div></div></aside></>;
 }

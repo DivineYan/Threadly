@@ -74,6 +74,28 @@ export const uploadApi = {
   },
 };
 
+export interface Product {
+  id: string; sku: string; name: string; category: string | null; market: string | null;
+  source_image_data_url: string | null; import_id: string | null; is_active: boolean;
+}
+
+export interface ExperimentDetail {
+  id: string; name: string; status: string;
+  arms: { name: string; variant_id: string; percent: number }[];
+  progress: Record<string, number>;
+  assignments: { sku: string; arm: string; variant_id: string; job_id: string | null; status: string; error: string | null }[];
+}
+
+export const productsApi = {
+  list: () => api.get<{ products: Product[]; count: number }>("/api/v1/products"),
+};
+
+export const experimentsApi = {
+  create: (code: string, body: { name: string; mode: "ab" | "full"; arms: { name: string; variant_id: string; percent: number }[]; product_ids: string[]; channel_ref?: string }) =>
+    api.post<{ experiment: ExperimentDetail }>(`/api/v1/prompts/${code}/experiments`, body),
+  get: (id: string) => api.get<{ experiment: ExperimentDetail }>(`/api/v1/experiments/${id}`),
+};
+
 // ---- 类型(对齐后端) ----
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "timeout";
 export type NodeStatus = "pending" | "running" | "succeeded" | "failed" | "skipped" | "blocked";
