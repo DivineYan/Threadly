@@ -166,6 +166,31 @@ class EngineSettings:
 
 
 @dataclass(frozen=True)
+class ConnectionBudgetSettings:
+    max_connections: int = 100
+    reserved_connections: int = 10
+    api_processes: int = 1
+    worker_processes: int = 1
+
+    def __post_init__(self) -> None:
+        if self.max_connections < 1 or self.reserved_connections < 0:
+            raise ValueError("connection budget limits are invalid")
+        if self.api_processes < 1 or self.worker_processes < 1:
+            raise ValueError("connection budget process counts must be positive")
+        if self.reserved_connections >= self.max_connections:
+            raise ValueError("connection budget reserve must be below max connections")
+
+    @classmethod
+    def from_env(cls) -> "ConnectionBudgetSettings":
+        return cls(
+            max_connections=_int_env("POSTGRES_MAX_CONNECTIONS", 100),
+            reserved_connections=_int_env("POSTGRES_RESERVED_CONNECTIONS", 10),
+            api_processes=_int_env("API_PROCESS_COUNT", 1),
+            worker_processes=_int_env("WORKER_COUNT", 1),
+        )
+
+
+@dataclass(frozen=True)
 class Settings:
     server: ServerSettings
     ops_database: DatabaseSettings
@@ -174,6 +199,7 @@ class Settings:
     logs_database: DatabaseSettings
     auth: AuthSettings
     engine: EngineSettings
+    connection_budget: ConnectionBudgetSettings
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -186,6 +212,7 @@ class Settings:
             logs_database=DatabaseSettings.from_env("LOGS"),
             auth=AuthSettings.from_env(),
             engine=EngineSettings.from_env(),
+            connection_budget=ConnectionBudgetSettings.from_env(),
         )
 
 
@@ -202,6 +229,7 @@ __all__ = [
     "RateLimitSettings",
     "AuthSettings",
     "EngineSettings",
+    "ConnectionBudgetSettings",
     "Settings",
     "get_settings",
 ]

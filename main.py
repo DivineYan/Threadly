@@ -20,6 +20,7 @@ from loguru import logger as log
 from src.api import create_api_router
 from src.config import get_settings
 from src.database import close_database, init_database
+from src.database.connection_budget import validate_connection_budget
 
 settings = get_settings()
 
@@ -27,6 +28,13 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage application lifespan: init DB only. 迁移由 `python -m src.database.migrate` 单独跑."""
+    budget = validate_connection_budget(settings)
+    log.info(
+        "database budget role=api required={} available={} process_max={}",
+        budget.required,
+        budget.available,
+        budget.api_per_process,
+    )
     app.state.settings = settings
     app.state.db_manager = init_database(settings, databases=("ops", "guardrail"))
     log.info("Cogniflow API started on port {}", settings.server.port)

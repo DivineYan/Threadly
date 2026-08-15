@@ -18,6 +18,7 @@ from loguru import logger as log
 
 from src.config import get_settings
 from src.database import init_database, close_database
+from src.database.connection_budget import validate_connection_budget
 import src.fulfillment  # noqa: F401  触发节点 handler 注册
 import src.imagegen  # noqa: F401
 import src.analysis  # noqa: F401
@@ -28,6 +29,13 @@ from src.engine.scheduler.base import DbPollScheduler
 
 async def main() -> None:
     settings = get_settings()
+    budget = validate_connection_budget(settings)
+    log.info(
+        "database budget role=worker required={} available={} process_max={}",
+        budget.required,
+        budget.available,
+        budget.worker_per_process,
+    )
     db_manager = init_database(settings, databases=("ops", "guardrail"))
     # 迁移由 `python -m src.database.migrate` 单独跑, worker 只连库
 
