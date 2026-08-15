@@ -30,6 +30,10 @@ Introduce explicit `pool_min_size` and `pool_max_size` fields on `DatabaseSettin
 Pass them to `peewee_async.PostgresqlDatabase` as aiopg
 `pool_params={"minsize": ..., "maxsize": ...}`.
 
+The synchronous connection currently opened by `_init_database()` is a bootstrap probe used to
+verify or create the database. It must be closed immediately after that check; it is not part of the
+steady-state async pool and must not consume an unbudgeted connection for the process lifetime.
+
 Configuration validation must enforce:
 
 - `0 <= pool_min_size <= pool_max_size`;
