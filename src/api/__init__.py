@@ -15,6 +15,7 @@ from src.api.prompt_api import router as prompt_router
 from src.api.trigger_api import router as trigger_router
 from src.api.upload_api import router as upload_router
 from src.api.product_api import router as product_router
+from src.api.experiment_api import router as experiment_router
 
 
 def create_api_router() -> APIRouter:
@@ -26,6 +27,7 @@ def create_api_router() -> APIRouter:
     api_router.include_router(analysis_router)
     api_router.include_router(upload_router)
     api_router.include_router(product_router)
+    api_router.include_router(experiment_router)
     return api_router
 
 
