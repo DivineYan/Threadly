@@ -47,6 +47,16 @@ def test_initialize_rejects_unknown_database_before_opening_any_pool(monkeypatch
     assert names == []
 
 
+def test_initialize_rejects_duplicate_database_before_opening_any_pool(monkeypatch):
+    manager = DatabaseManager()
+    names = _record_initialization(monkeypatch, manager)
+
+    with pytest.raises(ValueError, match="duplicate database"):
+        manager.initialize(_settings(), databases=("ops", "ops"))
+
+    assert names == []
+
+
 def test_initialize_defaults_to_all_databases(monkeypatch):
     manager = DatabaseManager()
     names = _record_initialization(monkeypatch, manager)

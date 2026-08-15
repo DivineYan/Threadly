@@ -62,6 +62,8 @@ class DatabaseManager:
             "logs": logs_database_proxy,
         }
         selected = tuple(databases) if databases is not None else tuple(database_settings)
+        if len(selected) != len(set(selected)):
+            raise ValueError("duplicate database names are not allowed")
         unknown = set(selected) - set(database_settings)
         if unknown:
             raise ValueError(f"unknown database: {', '.join(sorted(unknown))}")

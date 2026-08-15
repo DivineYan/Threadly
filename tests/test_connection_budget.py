@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.config.settings import ConnectionBudgetSettings, DatabaseSettings, EngineSettings
+from src.config.settings import ConnectionBudgetSettings, DatabaseSettings, EngineSettings, Settings
 from src.database.connection_budget import calculate_connection_budget, validate_connection_budget
 
 
@@ -60,6 +60,22 @@ def test_connection_budget_defaults(monkeypatch):
     assert budget.reserved_connections == 10
     assert budget.api_processes == 1
     assert budget.worker_processes == 1
+
+
+def test_settings_constructor_keeps_previous_call_shape():
+    database = _database()
+
+    settings = Settings(
+        server=object(),
+        ops_database=database,
+        auth_database=database,
+        guardrail_database=database,
+        logs_database=database,
+        auth=object(),
+        engine=EngineSettings(),
+    )
+
+    assert settings.connection_budget == ConnectionBudgetSettings()
 
 
 def test_budget_and_engine_read_same_worker_count(monkeypatch):

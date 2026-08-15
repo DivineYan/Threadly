@@ -199,7 +199,7 @@ class Settings:
     logs_database: DatabaseSettings
     auth: AuthSettings
     engine: EngineSettings
-    connection_budget: ConnectionBudgetSettings
+    connection_budget: ConnectionBudgetSettings = field(default_factory=ConnectionBudgetSettings)
 
     @classmethod
     def from_env(cls) -> "Settings":
