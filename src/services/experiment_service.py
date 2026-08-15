@@ -27,4 +27,16 @@ def assign_products(
         yield {**product, "arm": arm, "variant_id": variant_id}
 
 
-__all__ = ["assign_products"]
+def derive_experiment_status(job_statuses: Iterable[str], *, has_metric_snapshot: bool) -> str:
+    """从冻结 SKU 对应的 Job 终态推导实验聚合状态。"""
+    statuses = list(job_statuses)
+    if not statuses or all(status in {"failed", "cancelled", "timeout"} for status in statuses):
+        return "failed"
+    if any(status in {"running", "pending"} for status in statuses):
+        return "running"
+    if any(status == "queued" for status in statuses):
+        return "queued"
+    return "completed" if has_metric_snapshot else "collecting"
+
+
+__all__ = ["assign_products", "derive_experiment_status"]

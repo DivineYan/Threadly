@@ -1,5 +1,5 @@
 from src.database.models import ExperimentAssignment
-from src.services.experiment_service import assign_products
+from src.services.experiment_service import assign_products, derive_experiment_status
 
 
 def test_assignment_keeps_immutable_arm_and_product_snapshot():
@@ -37,3 +37,15 @@ def test_assignments_reject_weights_not_totaling_one_hundred():
         assert str(error) == "A/B 流量之和必须为 100%"
     else:
         raise AssertionError("expected weight validation error")
+
+
+def test_experiment_moves_to_collecting_after_all_generation_jobs_finish():
+    assert derive_experiment_status(["succeeded", "failed"], has_metric_snapshot=False) == "collecting"
+
+
+def test_experiment_completes_only_after_metrics_arrive():
+    assert derive_experiment_status(["succeeded", "succeeded"], has_metric_snapshot=True) == "completed"
+
+
+def test_experiment_is_running_while_any_generation_job_runs():
+    assert derive_experiment_status(["succeeded", "running"], has_metric_snapshot=False) == "running"
