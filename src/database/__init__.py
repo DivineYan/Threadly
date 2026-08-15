@@ -82,6 +82,7 @@ class DatabaseManager:
             password=db_settings.password,
             host=db_settings.host,
             port=db_settings.port,
+            options="-c timezone=UTC",
             pool_params={
                 "minsize": db_settings.pool_min_size,
                 "maxsize": db_settings.pool_max_size,
@@ -97,6 +98,7 @@ class DatabaseManager:
                 password=db_settings.password,
                 host=db_settings.host,
                 port=db_settings.port,
+                options="-c timezone=UTC",
                 pool_params={"minsize": 1, "maxsize": 1},
             )
             try:

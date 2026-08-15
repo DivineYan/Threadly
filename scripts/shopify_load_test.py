@@ -71,6 +71,14 @@ def job_latency_ms(job: dict[str, Any]) -> dict[str, float] | None:
     }
 
 
+def service_window_seconds(jobs: list[dict[str, Any]]) -> float:
+    created = [datetime.fromisoformat(job["created_at"]) for job in jobs if job.get("created_at")]
+    finished = [datetime.fromisoformat(job["finished_at"]) for job in jobs if job.get("finished_at")]
+    if not created or not finished:
+        return 0.0
+    return (max(finished) - min(created)).total_seconds()
+
+
 def summarize(
     *,
     total_requests: int,
@@ -175,6 +183,7 @@ async def run_load(
         queue_latencies: list[float] = []
         execution_latencies: list[float] = []
         finished_latencies: list[float] = []
+        terminal_jobs: list[dict[str, Any]] = []
         pending = set(job_ids)
         deadline = time.perf_counter() + timeout_seconds
         poll_semaphore = asyncio.Semaphore(min(concurrency, 100))
@@ -196,6 +205,7 @@ async def run_load(
                 if status in TERMINAL_STATES:
                     statuses[job_id] = status
                     pending.remove(job_id)
+                    terminal_jobs.append(job)
                     latency = job_latency_ms(job)
                     if latency is not None:
                         queue_latencies.append(latency["queue"])
@@ -203,7 +213,8 @@ async def run_load(
                         finished_latencies.append(latency["end_to_end"])
             if pending:
                 await asyncio.sleep(0.2)
-        completion_seconds = time.perf_counter() - ingress_started
+        observation_seconds = time.perf_counter() - ingress_started
+        completion_seconds = service_window_seconds(terminal_jobs)
 
     accepted = sum(bool(item.get("accepted")) for item in responses)
     idempotent_hits = sum(bool(item.get("idempotent_hit")) for item in responses)
@@ -230,6 +241,7 @@ async def run_load(
         completion_seconds=completion_seconds,
     )
     report["orders"]["timed_out"] = len(pending)
+    report["duration_seconds"]["observation"] = round(observation_seconds, 3)
     error_counts: dict[str, int] = {}
     for item in responses:
         if item.get("accepted"):

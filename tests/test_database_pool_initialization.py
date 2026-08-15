@@ -38,6 +38,7 @@ def test_init_database_passes_pool_bounds_and_closes_sync_probe(monkeypatch):
     DatabaseManager()._init_database("ops", _settings())
 
     assert instances[0].kwargs["pool_params"] == {"minsize": 0, "maxsize": 3}
+    assert instances[0].kwargs["options"] == "-c timezone=UTC"
     assert instances[0].closed is True
 
 
@@ -73,5 +74,6 @@ def test_create_database_fallback_closes_admin_and_reopened_probe(monkeypatch):
     target, admin = instances
     assert admin.database == "postgres"
     assert admin.kwargs["pool_params"] == {"minsize": 1, "maxsize": 1}
+    assert admin.kwargs["options"] == "-c timezone=UTC"
     assert admin.closed is True
     assert target.closed is True

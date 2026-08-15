@@ -4,6 +4,7 @@ from scripts.shopify_load_test import (
     build_events,
     duplicate_job_count,
     job_latency_ms,
+    service_window_seconds,
     summarize,
 )
 
@@ -61,6 +62,23 @@ def test_job_latency_uses_server_lifecycle_timestamps() -> None:
         "execution": 750.0,
         "end_to_end": 1000.0,
     }
+
+
+def test_service_window_uses_first_created_and_last_finished_job() -> None:
+    seconds = service_window_seconds(
+        [
+            {
+                "created_at": "2026-08-16T00:00:02+00:00",
+                "finished_at": "2026-08-16T00:00:03+00:00",
+            },
+            {
+                "created_at": "2026-08-16T00:00:00+00:00",
+                "finished_at": "2026-08-16T00:00:05+00:00",
+            },
+        ]
+    )
+
+    assert seconds == 5.0
 
 
 def test_build_events_rejects_invalid_rate() -> None:
