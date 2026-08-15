@@ -21,7 +21,7 @@ export const api = {
   post: <T>(p: string, body?: unknown) => req<T>(p, { method: "POST", body: JSON.stringify(body ?? {}) }),
   del: <T>(p: string) => req<T>(p, { method: "DELETE" }),
   // 上传文件: 不设 Content-Type, 让浏览器自带 multipart boundary
-  upload: <T>(p: string, formData: FormData) => req<T>(p, { method: "POST", body: formData }),
+  upload: <T>(p: string, formData: FormData) => req<T>(p, { method: "POST", body: formData, headers: {} }),
 };
 
 // ---- Prompt 操作 ----
@@ -88,6 +88,11 @@ export interface ExperimentDetail {
 
 export const productsApi = {
   list: () => api.get<{ products: Product[]; count: number }>("/api/v1/products"),
+  import: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return api.upload<{ import_id: string; imported_count: number; products: Product[] }>("/api/v1/products/import", form);
+  },
 };
 
 export const experimentsApi = {

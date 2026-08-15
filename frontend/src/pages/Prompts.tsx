@@ -1,6 +1,6 @@
 import { useState, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Columns2, ExternalLink, Eye, GitFork, Image as ImageIcon, LoaderCircle, Play, Plus, Scale, Send, Sparkles, Undo2, UploadCloud, X } from "lucide-react";
+import { ArrowLeft, Columns2, ExternalLink, Image as ImageIcon, LoaderCircle, Play, Plus, Send, Sparkles, UploadCloud, X } from "lucide-react";
 import { AppShell } from "../components/AppShell";
 import { Card, CardHeader, Button, StatusBadge, Empty, Table, Th, Td, Tr, Input, Label, fmtTime } from "../components/ui";
 import { api, promptsApi, imagesApi, jobsApi, uploadApi, productsApi, experimentsApi, type ExperimentDetail, type Product, type Prompt, type PromptVariant, type VariantImage } from "../lib/api";
@@ -118,7 +118,6 @@ function NewPromptForm({ onClose, onCreated }: { onClose: () => void; onCreated:
 
 // ---- Prompt 详情 + 灰度控制 + 版本管理 ----
 function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
-  const qc = useQueryClient();
   const [showNewVariant, setShowNewVariant] = useState(false);
   const [viewImagesFor, setViewImagesFor] = useState<PromptVariant | null>(null);
   const [tryGenFor, setTryGenFor] = useState<PromptVariant | null>(null);
@@ -128,64 +127,30 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
     queryKey: ["prompt", code],
     queryFn: () => api.get<{ prompt: Prompt; variants: PromptVariant[] }>(`/api/v1/prompts/${code}`),
   });
-  const rollbackMut = useMutation({
-    mutationFn: () => promptsApi.rollback(code),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["prompt", code] }),
-  });
-
   const variants = data?.variants ?? [];
-  const canary = variants.find((v) => v.rollout_status === "canary");
-  const full = variants.find((v) => v.rollout_status === "full");
-  const shadow = variants.find((v) => v.rollout_status === "shadow");
 
   return (
-    <AppShell title={`Prompts / ${code}`} subtitle="Grayscale rollout & version control">
+    <AppShell title={`Prompts / ${code}`} subtitle="Version library, image testing & experiments">
       <div className="flex items-center justify-between mb-4">
         <Button variant="text" onClick={onBack}><ArrowLeft size={14} strokeWidth={1.5} /> Back to catalog</Button>
         <div className="flex gap-2"><Button variant="ghost" onClick={() => setShowExperiment(true)}><Play size={14} strokeWidth={1.5} /> Start experiment</Button><Button variant="primary" onClick={() => setShowNewVariant(true)}><Plus size={14} strokeWidth={1.5} /> New Variant</Button></div>
       </div>
 
-      {/* 灰度控制面板 */}
-      <Card className="mb-6">
-        <CardHeader
-          title="Rollout Control"
-          meta="New-old variant replacement"
-          action={
-            <Button variant="danger" onClick={() => rollbackMut.mutate()} disabled={!canary}>
-              <Undo2 size={14} strokeWidth={1.5} /> Rollback
-            </Button>
-          }
-        />
-        <div className="p-6 grid grid-cols-3 gap-4">
-          <RoleCard role="Full (Current)" icon={GitFork} variant={full} />
-          <RoleCard role="Canary" icon={Scale} variant={canary} accent />
-          <RoleCard role="Shadow" icon={Eye} variant={shadow} />
-        </div>
-      </Card>
-
       {experiment && <ExperimentSummary experiment={experiment} />}
 
       {/* 版本列表 + 发布操作 */}
       <Card>
-        <CardHeader title="All Variants" meta="Version history, rollout actions & metrics" />
+        <CardHeader title="Version library" meta="Test each variant and compare generated images" />
         {variants.length === 0 ? <Empty text="No variants yet — create one" /> : (
           <Table>
             <thead>
-              <tr><Th>Version</Th><Th>Status</Th><Th>Traffic</Th><Th>Description</Th><Th>Metrics</Th><Th>Actions</Th><Th>Try / Images</Th></tr>
+              <tr><Th>Version</Th><Th>Description</Th><Th>Image testing</Th></tr>
             </thead>
             <tbody>
               {variants.map((v) => (
                 <Tr key={v.id}>
                   <Td className="mono font-medium">{v.version}</Td>
-                  <Td><StatusBadge status={v.rollout_status === "full" ? "ok" : v.rollout_status === "canary" ? "running" : v.rollout_status === "retired" ? "info" : "queued"} /></Td>
-                  <Td className="tabular-nums text-ink-soft">{v.rollout_percent}%</Td>
                   <Td className="text-ink-soft text-xs max-w-[200px] truncate">{v.description || "—"}</Td>
-                  <Td className="text-xs text-ink-faint">
-                    {v.metrics ? Object.entries(v.metrics).map(([k, n]) => `${k}:${n}`).join("  ") : "—"}
-                  </Td>
-                  <Td>
-                    <VariantActions code={code} variant={v} />
-                  </Td>
                   <Td>
                     <div className="flex items-center gap-1.5">
                       <button
@@ -230,56 +195,6 @@ function PromptDetail({ code, onBack }: { code: string; onBack: () => void }) {
 }
 
 // ---- 版本发布操作按钮 ----
-function VariantActions({ code, variant }: { code: string; variant: PromptVariant }) {
-  const qc = useQueryClient();
-  const [percent, setPercent] = useState(5);
-  const rolMut = useMutation({
-    mutationFn: (args: { status: string; percent?: number }) => promptsApi.rollout(code, variant.id, args.status, args.percent),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["prompt", code] }),
-  });
-
-  if (variant.rollout_status === "full") {
-    return <span className="text-xs text-ink-faint">— Active —</span>;
-  }
-  if (variant.rollout_status === "retired") {
-    return <span className="text-xs text-ink-faint">— Retired —</span>;
-  }
-
-  return (
-    <div className="flex items-center gap-1.5">
-      <input
-        type="number"
-        min={1}
-        max={100}
-        value={percent}
-        onChange={(event) => setPercent(Math.min(100, Math.max(1, Number(event.target.value) || 1)))}
-        aria-label="Canary traffic percentage"
-        className="h-7 w-12 px-1.5 rounded-[4px] border border-line text-right text-[11px] tabular-nums text-ink focus:outline-none focus:border-accent"
-      />
-      <span className="text-[11px] text-ink-faint -ml-1">%</span>
-      <button
-        onClick={() => rolMut.mutate({ status: "canary", percent })}
-        className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-accent border border-accent/40 hover:bg-accent-soft"
-        title={`Canary ${percent}%`}
-      >
-        Canary
-      </button>
-      <button
-        onClick={() => rolMut.mutate({ status: "full" })}
-        className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-ink border border-line-strong hover:bg-surface-alt"
-      >
-        Full
-      </button>
-      <button
-        onClick={() => rolMut.mutate({ status: "shadow" })}
-        className="transition-base h-7 px-2 rounded-[4px] text-[11px] font-medium text-ink-soft border border-line hover:bg-surface-alt"
-      >
-        Shadow
-      </button>
-    </div>
-  );
-}
-
 // ---- 图产物画廊: 只消费 Artefact, 不改变工作流或发布语义 ----
 function ImageGalleryDrawer({
   code, primary, variants, onClose,
@@ -566,36 +481,14 @@ function NewVariantDrawer({ code, onClose }: { code: string; onClose: () => void
   );
 }
 
-function RoleCard({ role, icon: Icon, variant, accent }: { role: string; icon: typeof GitFork; variant?: PromptVariant; accent?: boolean }) {
-  return (
-    <div className={clsx("p-4 rounded-[6px] border transition-base", accent ? "border-accent/40 bg-accent-soft/40" : "border-line bg-surface-alt/50")}>
-      <div className="flex items-center gap-2 mb-2">
-        <Icon size={14} strokeWidth={1.5} className={accent ? "text-accent" : "text-ink-faint"} />
-        <span className="meta-label">{role}</span>
-      </div>
-      {variant ? (
-        <div>
-          <p className="mono text-sm font-medium text-ink">{variant.version}</p>
-          <p className="text-xs text-ink-soft mt-1">{variant.rollout_percent}% traffic</p>
-          {variant.metrics && (
-            <p className="text-[11px] text-ink-faint mt-1">
-              {Object.entries(variant.metrics).map(([k, n]) => `${k}: ${n}`).join(" · ")}
-            </p>
-          )}
-        </div>
-      ) : (
-        <p className="text-xs text-ink-faint py-1">Not set</p>
-      )}
-    </div>
-  );
-}
-
 function ExperimentSummary({ experiment }: { experiment: ExperimentDetail }) {
   const progress = Object.entries(experiment.progress);
   return <Card className="mt-6"><CardHeader title="Experiment run" meta={experiment.name} action={<StatusBadge status={experiment.status} />} /><div className="p-6 grid gap-5 md:grid-cols-[1fr_280px]"><div><p className="meta-label mb-3">Split</p><div className="flex gap-2">{experiment.arms.map((arm) => <span key={arm.name} className="border border-line rounded-[4px] px-3 py-2 text-sm"><span className="mono font-medium">{arm.name}</span><span className="text-ink-soft"> · {arm.percent}%</span></span>)}</div></div><div><p className="meta-label mb-3">Generation progress</p><div className="flex flex-wrap gap-x-4 gap-y-2 text-sm">{progress.map(([state, count]) => <span key={state} className="text-ink-soft"><b className="text-ink tabular-nums">{count}</b> {state}</span>)}</div></div></div></Card>;
 }
 
 function ExperimentDrawer({ code, variants, onClose, onCreated }: { code: string; variants: PromptVariant[]; onClose: () => void; onCreated: (experiment: ExperimentDetail) => void }) {
+  const queryClient = useQueryClient();
+  const importRef = useRef<HTMLInputElement>(null);
   const [name, setName] = useState("");
   const [mode, setMode] = useState<"ab" | "full">("ab");
   const [firstId, setFirstId] = useState(variants[0]?.id ?? "");
@@ -605,8 +498,9 @@ function ExperimentDrawer({ code, variants, onClose, onCreated }: { code: string
   const [error, setError] = useState("");
   const { data } = useQuery({ queryKey: ["products", "experiment"], queryFn: productsApi.list });
   const products = data?.products ?? [];
+  const importMutation = useMutation({ mutationFn: (file: File) => productsApi.import(file), onSuccess: () => queryClient.invalidateQueries({ queryKey: ["products", "experiment"] }), onError: (e: Error) => setError(e.message) });
   const validSplit = mode === "full" || firstWeight > 0 && firstWeight < 100 && firstId !== secondId;
   const mutation = useMutation({ mutationFn: () => experimentsApi.create(code, { name, mode, product_ids: selected, arms: mode === "full" ? [{ name: "Full", variant_id: firstId, percent: 100 }] : [{ name: "V1", variant_id: firstId, percent: firstWeight }, { name: "V2", variant_id: secondId, percent: 100 - firstWeight }] }), onSuccess: ({ experiment }) => onCreated(experiment), onError: (e: Error) => setError(e.message) });
   const toggle = (id: string) => setSelected((current) => current.includes(id) ? current.filter((value) => value !== id) : [...current, id]);
-  return <><div className="fixed inset-0 z-40 bg-ink/15" onClick={onClose} /><aside className="fixed z-50 right-0 top-0 h-full w-full max-w-[560px] bg-surface border-l border-line shadow-sm overflow-y-auto"><div className="h-14 px-6 border-b border-line flex items-center justify-between"><div><p className="text-[15px] font-semibold">Start experiment</p><p className="text-xs text-ink-soft mt-0.5">Freeze products, split variants, then create jobs.</p></div><button onClick={onClose} aria-label="Close experiment" className="text-ink-faint hover:text-ink"><X size={18} /></button></div><div className="p-6 space-y-5"><div><Label>Experiment name</Label><Input value={name} onChange={(e) => setName(e.target.value)} placeholder="US accessory image test" className="w-full" /></div><div><Label>Mode</Label><div className="flex gap-2"><Button variant={mode === "ab" ? "primary" : "ghost"} onClick={() => setMode("ab")}>A/B split</Button><Button variant={mode === "full" ? "primary" : "ghost"} onClick={() => setMode("full")}>Full rollout</Button></div></div><div className="grid grid-cols-2 gap-3"><div><Label>{mode === "ab" ? "V1" : "Variant"}</Label><select value={firstId} onChange={(e) => setFirstId(e.target.value)} className="w-full h-8 px-2 border border-line-strong rounded-[4px] bg-surface text-sm">{variants.map((v) => <option key={v.id} value={v.id}>{v.version}</option>)}</select></div>{mode === "ab" && <div><Label>V1 traffic</Label><Input type="number" min={1} max={99} value={firstWeight} onChange={(e) => setFirstWeight(Number(e.target.value))} className="w-full" /></div>}</div>{mode === "ab" && <div className="grid grid-cols-2 gap-3"><div><Label>V2</Label><select value={secondId} onChange={(e) => setSecondId(e.target.value)} className="w-full h-8 px-2 border border-line-strong rounded-[4px] bg-surface text-sm">{variants.map((v) => <option key={v.id} value={v.id}>{v.version}</option>)}</select></div><div><Label>V2 traffic</Label><div className="h-8 px-3 flex items-center border border-line rounded-[4px] text-sm text-ink-soft">{100 - firstWeight}%</div></div></div>}<div><Label>Products ({selected.length} selected)</Label><div className="max-h-52 overflow-y-auto border border-line rounded-[4px]">{products.length === 0 ? <p className="p-4 text-sm text-ink-faint">Import products first.</p> : products.map((product: Product) => <label key={product.id} className="flex items-center gap-3 px-3 h-10 border-b border-line last:border-0 cursor-pointer hover:bg-surface-alt"><input type="checkbox" checked={selected.includes(product.id)} onChange={() => toggle(product.id)} /><span className="mono text-xs">{product.sku}</span><span className="text-sm truncate">{product.name}</span></label>)}</div></div>{!validSplit && <p className="text-xs text-err">A/B traffic must total 100% and use two different variants.</p>}{error && <p className="text-xs text-err">{error}</p>}<div className="flex gap-2 pt-2"><Button variant="primary" disabled={!name || !selected.length || !validSplit || mutation.isPending} onClick={() => mutation.mutate()}>{mutation.isPending ? <LoaderCircle size={14} className="animate-spin" /> : <Play size={14} />}Start experiment</Button><Button variant="text" onClick={onClose}>Cancel</Button></div></div></aside></>;
+  return <><div className="fixed inset-0 z-40 bg-ink/15" onClick={onClose} /><aside className="fixed z-50 right-0 top-0 h-full w-full max-w-[560px] bg-surface border-l border-line shadow-sm overflow-y-auto"><div className="h-14 px-6 border-b border-line flex items-center justify-between"><div><p className="text-[15px] font-semibold">Start experiment</p><p className="text-xs text-ink-soft mt-0.5">Freeze products, split variants, then create jobs.</p></div><button onClick={onClose} aria-label="Close experiment" className="text-ink-faint hover:text-ink"><X size={18} /></button></div><div className="p-6 space-y-5"><div><Label>Experiment name</Label><Input value={name} onChange={(e) => setName(e.target.value)} placeholder="US accessory image test" className="w-full" /></div><div><Label>Mode</Label><div className="flex gap-2"><Button variant={mode === "ab" ? "primary" : "ghost"} onClick={() => setMode("ab")}>A/B split</Button><Button variant={mode === "full" ? "primary" : "ghost"} onClick={() => setMode("full")}>Full rollout</Button></div></div><div className="grid grid-cols-2 gap-3"><div><Label>{mode === "ab" ? "V1" : "Variant"}</Label><select value={firstId} onChange={(e) => setFirstId(e.target.value)} className="w-full h-8 px-2 border border-line-strong rounded-[4px] bg-surface text-sm">{variants.map((v) => <option key={v.id} value={v.id}>{v.version}</option>)}</select></div>{mode === "ab" && <div><Label>V1 traffic</Label><Input type="number" min={1} max={99} value={firstWeight} onChange={(e) => setFirstWeight(Number(e.target.value))} className="w-full" /></div>}</div>{mode === "ab" && <div className="grid grid-cols-2 gap-3"><div><Label>V2</Label><select value={secondId} onChange={(e) => setSecondId(e.target.value)} className="w-full h-8 px-2 border border-line-strong rounded-[4px] bg-surface text-sm">{variants.map((v) => <option key={v.id} value={v.id}>{v.version}</option>)}</select></div><div><Label>V2 traffic</Label><div className="h-8 px-3 flex items-center border border-line rounded-[4px] text-sm text-ink-soft">{100 - firstWeight}%</div></div></div>}<div><div className="flex items-center justify-between mb-1.5"><Label>Products ({selected.length} selected)</Label><button onClick={() => importRef.current?.click()} className="text-xs text-accent hover:text-ink flex items-center gap-1"><UploadCloud size={13} />{importMutation.isPending ? "Importing…" : "Import products"}</button></div><input ref={importRef} type="file" accept=".xlsx,.csv" className="hidden" onChange={(e) => { const file = e.target.files?.[0]; if (file) importMutation.mutate(file); e.currentTarget.value = ""; }} /><div className="max-h-52 overflow-y-auto border border-line rounded-[4px]">{products.length === 0 ? <p className="p-4 text-sm text-ink-faint">Upload an Excel workbook with embedded images, or a CSV with image data URLs.</p> : products.map((product: Product) => <label key={product.id} className="flex items-center gap-3 px-3 h-10 border-b border-line last:border-0 cursor-pointer hover:bg-surface-alt"><input type="checkbox" checked={selected.includes(product.id)} onChange={() => toggle(product.id)} /><span className="mono text-xs">{product.sku}</span><span className="text-sm truncate">{product.name}</span></label>)}</div></div>{!validSplit && <p className="text-xs text-err">A/B traffic must total 100% and use two different variants.</p>}{error && <p className="text-xs text-err">{error}</p>}<div className="flex gap-2 pt-2"><Button variant="primary" disabled={!name || !selected.length || !validSplit || mutation.isPending} onClick={() => mutation.mutate()}>{mutation.isPending ? <LoaderCircle size={14} className="animate-spin" /> : <Play size={14} />}Start experiment</Button><Button variant="text" onClick={onClose}>Cancel</Button></div></div></aside></>;
 }
