@@ -1,0 +1,68 @@
+# Shopify 订单端到端压测
+
+这套压测区分两个指标：
+
+- `webhook.requests_per_second`：API 每秒可靠接收并落库的 Shopify 推送数。
+- `orders.completed_per_second`：Worker 每秒真正完成的唯一订单数，适合描述业务承载量。
+
+## 1. 启动可控 Shopify 模拟器
+
+```powershell
+python scripts/shopify_mock.py --latency-ms 200 --failure-rate 0.01 --rate-limit 100
+```
+
+模拟器支持接口延迟、随机 503、每秒限流和 `X-Idempotency-Key` 重放去重。
+
+若要让履约流程调用模拟器，将 `shopify_api` 的 `base_url` 临时改为
+`http://127.0.0.1:8101`。库存和物流叶子可以继续使用项目原有 mock，避免把多个变量混在
+第一轮基准测试中。
+
+## 2. 准备触发器并启动服务
+
+确认存在指向 `fulfillment_v1` 的 Webhook 触发器，例如：
+
+```http
+POST /api/v1/triggers
+Content-Type: application/json
+
+{"code":"shopify_order","type":"webhook","template_code":"fulfillment_v1","config":{}}
+```
+
+随后分别启动 API 和一个或多个 Worker。
+
+## 3. 运行阶梯压测
+
+先预热，再逐级增加订单数和并发，不要一开始只测单个极端值：
+
+```powershell
+python scripts/shopify_load_test.py --orders 100 --concurrency 10 --duplicate-rate 0.10
+python scripts/shopify_load_test.py --orders 1000 --concurrency 50 --duplicate-rate 0.10
+python scripts/shopify_load_test.py --orders 5000 --concurrency 100 --duplicate-rate 0.10
+```
+
+`--duplicate-rate 0.10` 表示额外模拟 10% 的 Shopify 重复投递。每轮同时记录数据库 CPU、连接数、
+队列积压量和 Worker CPU；当成功率下降、P95 急升或积压无法回落时，上一档是更可信的稳定容量。
+
+端到端延迟由压测客户端的单调时钟测量（发出 Webhook 到观察到终态），避免数据库无时区字段在
+UTC 与本地时区之间直接相减产生固定偏差。
+
+简历只使用持续多轮稳定的结果，写成：
+
+> 模拟 Shopify 峰值订单流量，系统在 N Worker 下稳定处理 X 单/s，P95 端到端延迟 Y 秒，
+> 10% 重复投递场景下重复任务数为 0。
+
+## 2026-08-16 本机基线
+
+外部叶子使用项目内置 Mock，每个 Worker 8 个执行槽位，所有档位均包含额外 10% 重复投递：
+
+| Worker | 唯一订单 | 成功/失败 | 端到端吞吐 | P95延迟 | 重复任务 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 100 | 100/0 | 3.47单/s | 24.9s | 0 |
+| 1 | 500 | 500/0 | 3.93单/s | 109.7s | 0 |
+| 2 | 500 | 500/0 | 7.62单/s | 51.3s | 0 |
+| 2 | 1000 | 1000/0 | 7.87单/s | 102.1s | 0 |
+| 4 | 500 | 451/49 | 12.65单/s | 29.7s | 0 |
+
+2 Worker 相对 1 Worker 的吞吐提升约 1.94 倍。4 Worker 档位触发 PostgreSQL
+`too many clients already`，失败来自多进程为多个数据库分别创建连接池，并非任务重复领取。
+因此当前扩容上限首先受数据库连接预算约束；修复连接池配置前，4 Worker 数据不能作为稳定容量。
