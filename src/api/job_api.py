@@ -107,7 +107,7 @@ async def resume_job(job_id: str) -> dict[str, Any]:
     if job is None:
         raise HTTPException(status_code=404, detail="job not found")
     # gate 场景 Job 挂在 running(有 blocked 节点) etc.; 失败场景 Job=failed
-    if job.status not in ("failed", "running"):
+    if job.status not in ("failed", "running", "blocked"):
         raise HTTPException(status_code=400, detail=f"job 状态 {job.status} 不可恢复")
     # 失败节点回退 pending(整 Job 重跑失败节点)
     await NodeInstance.update(status="pending", error=None,

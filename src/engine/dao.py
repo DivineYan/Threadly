@@ -6,13 +6,195 @@ peewee-async 1.x API: aio_get_or_none / aio_create / aio_save / query.aio_execut
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
 from typing import Any, Optional, Sequence
+from peewee import IntegrityError
 
 from src.database.models import Artefact, Job, NodeInstance, Span, WorkflowTemplate
+from src.database import get_ops_database
 from src.utils import generate_id
 
 # ---- Job ----
+
+
+@dataclass(frozen=True)
+class RecoveryResult:
+    requeued: int
+    failed: int
+    reset_nodes: int
+
+
+@asynccontextmanager
+async def owned_job_transaction(job_id: str, worker_id: str) -> AsyncIterator[bool]:
+    """Fence orchestration writes by locking a currently owned Job row."""
+    async def fetch_owned(database, cursor):  # noqa: ARG001
+        return await cursor.fetchone() is not None
+
+    database = get_ops_database()
+    async with database.aio_atomic():
+        owned = await database.aio_execute_sql(
+            """
+            SELECT 1 FROM job
+            WHERE id = %s AND status = 'running' AND worker_id = %s
+              AND lease_until >= NOW()
+            FOR UPDATE
+            """,
+            (job_id, worker_id),
+            fetch_results=fetch_owned,
+        )
+        yield owned
+
+async def claim_queued_jobs(
+    worker_id: str,
+    limit: int,
+    lease_seconds: int,
+) -> list[Job]:
+    """Atomically claim eligible jobs for one worker."""
+    if limit <= 0:
+        return []
+
+    async def fetch_rows(database, cursor):  # noqa: ARG001
+        rows = await cursor.fetchall()
+        columns = [column.name for column in cursor.description]
+        return [Job(**dict(zip(columns, row))) for row in rows]
+
+    database = get_ops_database()
+    jobs = await database.aio_execute_sql(
+        """
+        WITH candidates AS (
+            SELECT id
+            FROM job
+            WHERE status = 'queued' AND available_at <= NOW()
+            ORDER BY priority ASC, created_at ASC
+            FOR UPDATE SKIP LOCKED
+            LIMIT %s
+        )
+        UPDATE job AS j
+        SET status = 'running',
+            worker_id = %s,
+            heartbeat_at = NOW(),
+            lease_until = NOW() + (%s * INTERVAL '1 second'),
+            started_at = COALESCE(j.started_at, NOW()),
+            updated_at = NOW(),
+            attempt = j.attempt + 1
+        FROM candidates
+        WHERE j.id = candidates.id
+        RETURNING j.*
+        """,
+        (limit, worker_id, lease_seconds),
+        fetch_results=fetch_rows,
+    )
+    return sorted(jobs, key=lambda job: (job.priority, job.created_at))
+
+
+async def renew_job_lease(job_id: str, worker_id: str, lease_seconds: int) -> bool:
+    """Renew only an unexpired lease still owned by the same worker."""
+    async def fetch_count(database, cursor):  # noqa: ARG001
+        return cursor.rowcount
+
+    updated = await get_ops_database().aio_execute_sql(
+        """
+        UPDATE job
+        SET heartbeat_at = NOW(), lease_until = NOW() + (%s * INTERVAL '1 second'),
+            updated_at = NOW()
+        WHERE id = %s AND status = 'running' AND worker_id = %s
+          AND lease_until >= NOW()
+        """,
+        (lease_seconds, job_id, worker_id),
+        fetch_results=fetch_count,
+    )
+    return updated == 1
+
+
+async def recover_expired_jobs(max_attempts: int, limit: int = 100) -> RecoveryResult:
+    """Recover expired running Jobs in one PostgreSQL statement."""
+    async def fetch_result(database, cursor):  # noqa: ARG001
+        row = await cursor.fetchone()
+        return RecoveryResult(*row)
+
+    database = get_ops_database()
+    return await database.aio_execute_sql(
+        """
+        WITH candidates AS MATERIALIZED (
+            SELECT id, attempt
+            FROM job
+            WHERE status = 'running' AND lease_until < NOW()
+            ORDER BY lease_until ASC
+            FOR UPDATE SKIP LOCKED
+            LIMIT %s
+        ),
+        requeued AS (
+            UPDATE job AS j
+            SET status = 'queued', worker_id = NULL, lease_until = NULL,
+                heartbeat_at = NULL, available_at = NOW(), updated_at = NOW(), error = NULL
+            FROM candidates AS c
+            WHERE j.id = c.id AND c.attempt < %s
+            RETURNING j.id
+        ),
+        failed AS (
+            UPDATE job AS j
+            SET status = 'failed', worker_id = NULL, lease_until = NULL,
+                heartbeat_at = NULL, finished_at = NOW(), updated_at = NOW(),
+                error = 'job lease expired after maximum attempts'
+            FROM candidates AS c
+            WHERE j.id = c.id AND c.attempt >= %s
+            RETURNING j.id
+        ),
+        reset_nodes AS (
+            UPDATE node_instance AS n
+            SET status = 'pending', updated_at = NOW()
+            WHERE n.job_id IN (SELECT id FROM requeued) AND n.status = 'running'
+            RETURNING n.id
+        ),
+        fail_nodes AS (
+            UPDATE node_instance AS n
+            SET status = 'failed', finished_at = NOW(), updated_at = NOW(),
+                error = COALESCE(n.error, 'job lease expired after maximum attempts')
+            WHERE n.job_id IN (SELECT id FROM failed) AND n.status = 'running'
+            RETURNING n.id
+        )
+        SELECT
+            (SELECT COUNT(*) FROM requeued),
+            (SELECT COUNT(*) FROM failed),
+            (SELECT COUNT(*) FROM reset_nodes)
+        """,
+        (limit, max_attempts, max_attempts),
+        fetch_results=fetch_result,
+    )
+
+
+async def create_job_with_input(
+    *,
+    job_fields: dict[str, Any],
+    input_payload: Optional[dict[str, Any]],
+) -> tuple[Job, bool]:
+    """Create Job and input artefact atomically; return existing Job on idem conflict."""
+    database = get_ops_database()
+    try:
+        async with database.aio_atomic():
+            job = await Job.aio_create(**job_fields)
+            if input_payload:
+                input_ref = await put_artefact(
+                    job_id=job.id,
+                    node_instance_id="",
+                    node_id="__input__",
+                    kind="input",
+                    payload=input_payload,
+                )
+                await Job.update(input_artefact_ref=input_ref).where(Job.id == job.id).aio_execute()
+                job.input_artefact_ref = input_ref
+            return job, False
+    except IntegrityError:
+        idempotency_key = job_fields.get("idempotency_key")
+        if not idempotency_key:
+            raise
+        existing = await find_job_by_idempotency_key(idempotency_key)
+        if existing is None:
+            raise
+        return existing, True
 
 async def fetch_queued_jobs(limit: int = 20) -> Sequence[Job]:
     """拉待执行作业(按 priority 升序, M1 数字小优先)."""
@@ -43,6 +225,30 @@ async def finish_job(job_id: str, status: str, error: Optional[str] = None) -> N
             error=error,
         ).where(Job.id == job_id).aio_execute()
     )
+
+
+async def finish_owned_job(
+    job_id: str,
+    worker_id: str,
+    status: str,
+    error: Optional[str] = None,
+) -> bool:
+    """Write a terminal state only while the caller still owns the Job."""
+    async def fetch_count(database, cursor):  # noqa: ARG001
+        return cursor.rowcount
+
+    updated = await get_ops_database().aio_execute_sql(
+        """
+        UPDATE job
+        SET status = %s, finished_at = NOW(), updated_at = NOW(), error = %s,
+            worker_id = NULL, lease_until = NULL, heartbeat_at = NULL
+        WHERE id = %s AND status = 'running' AND worker_id = %s
+          AND lease_until >= NOW()
+        """,
+        (status, error, job_id, worker_id),
+        fetch_results=fetch_count,
+    )
+    return updated == 1
 
 
 async def get_job(job_id: str) -> Optional[Job]:
@@ -166,7 +372,8 @@ async def update_job_checkpoint(job_id: str, current_ni_id: Optional[str]) -> No
 async def set_job_blocked(job_id: str, reason: Optional[str] = None) -> None:
     """人在环中 gate: Job 挂起等审批."""
     await (
-        Job.update(status="running", extra=({"blocked_reason": reason} if reason else None),
+        Job.update(status="blocked", extra=({"blocked_reason": reason} if reason else None),
+                   worker_id=None, lease_until=None, heartbeat_at=None,
                    updated_at=datetime.now(timezone.utc))
         .where(Job.id == job_id).aio_execute()
     )
@@ -254,7 +461,7 @@ async def write_span(
 
 
 __all__ = [
-    "fetch_queued_jobs", "claim_job", "finish_job", "get_job", "get_job_by_run",
+    "RecoveryResult", "owned_job_transaction", "claim_queued_jobs", "renew_job_lease", "recover_expired_jobs", "create_job_with_input", "fetch_queued_jobs", "claim_job", "finish_job", "finish_owned_job", "get_job", "get_job_by_run",
     "find_job_by_idempotency_key", "get_active_template",
     "create_node_instance", "fetch_runnable_nodes", "claim_node_instance",
     "finish_node_instance", "get_node_instance", "get_nodes_for_job",

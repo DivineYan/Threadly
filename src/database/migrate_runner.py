@@ -24,6 +24,21 @@ _MIGRATIONS_PACKAGE = {
 }
 
 
+def _validate_unique_versions(files: list[Path]) -> None:
+    seen: dict[int, Path] = {}
+    for path in files:
+        match = re.match(r"v(\d+)_", path.name)
+        if match is None:
+            continue
+        version = int(match.group(1))
+        previous = seen.get(version)
+        if previous is not None:
+            raise ValueError(
+                f"duplicate migration version {version}: {previous.name}, {path.name}"
+            )
+        seen[version] = path
+
+
 def _bootstrap_schema_version(database) -> None:
     """Ensure schema_version table exists (chicken-and-egg bootstrap)."""
     database.execute_sql(
@@ -59,6 +74,7 @@ def run_migrations(database, db_name: str) -> None:
         f for f in migrations_dir.glob("v*.py")
         if re.match(r"v\d+_", f.name)
     )
+    _validate_unique_versions(files)
     if not files:
         log.info("No migration files for db '{}'", db_name)
         return

@@ -116,6 +116,11 @@ class Job(OpsBaseModel):
     input_artefact_ref = CharField(max_length=64, null=True)
     started_at = DateTimeField(null=True)
     finished_at = DateTimeField(null=True)
+    worker_id = CharField(max_length=64, null=True)
+    lease_until = DateTimeField(null=True)
+    heartbeat_at = DateTimeField(null=True)
+    available_at = DateTimeField(default=_utcnow)
+    attempt = IntegerField(default=0)
     error = TextField(null=True)
     extra = BinaryJSONField(null=True)
 

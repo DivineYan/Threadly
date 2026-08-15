@@ -16,20 +16,28 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from loguru import logger as log
 
 from src.engine import dao
 from src.engine.node_handler import NodeContext, NodeResult, get_handler
 from src.engine.span_recorder import SpanRecorder
+from src.engine.job_lease import JobLeaseLost
 from src.utils import generate_id
 
 
 class WorkflowRunner:
     """单 Job 的 DAG 执行器. 一个 Job 一个实例."""
 
-    def __init__(self, job: Any, template: Any):
+    def __init__(
+        self,
+        job: Any,
+        template: Any,
+        *,
+        worker_id: Optional[str] = None,
+        ownership_check: Optional[Callable[[], None]] = None,
+    ):
         self.job = job
         self.template = template
         self.nodes_def: list[dict] = template.nodes  # [{node_id, kind, ...}]
@@ -37,11 +45,24 @@ class WorkflowRunner:
         self._node_by_id: dict[str, dict] = {n["node_id"]: n for n in self.nodes_def}
         self.span_rec = SpanRecorder(job.run_id)
         self.root_span_id: Optional[str] = None
+        self.worker_id = worker_id
+        self._ownership_check = ownership_check or (lambda: None)
 
     async def run(self) -> None:
         """跑完整条 Job. 成功 → succeeded; 失败 → failed; gate → blocked."""
-        # 崩溃恢复: 把上次没跑完的 running 节点回退 pending
-        recovered = await dao.reset_running_nodes(self.job.id)
+        try:
+            self._ownership_check()
+        except JobLeaseLost:
+            return
+        if self.worker_id is None:
+            recovered = await dao.reset_running_nodes(self.job.id)
+            await self._seed_start_nodes()
+        else:
+            async with dao.owned_job_transaction(self.job.id, self.worker_id) as owned:
+                if not owned:
+                    return
+                recovered = await dao.reset_running_nodes(self.job.id)
+                await self._seed_start_nodes()
         # 根 span
         self.root_span_id = await self.span_rec.open(
             name=f"job:{self.job.id}", kind="node",
@@ -55,17 +76,19 @@ class WorkflowRunner:
                 node_snapshot={"crash_recovered_nodes": recovered},
             )
         try:
-            await self._seed_start_nodes()
             await self._drain_loop()
             # 判定终态: 没有失败且无 pending/blocked → succeeded
             await self._finalize()
         except _JobCancelled:
-            await dao.finish_job(self.job.id, "cancelled")
+            await self._finish_job("cancelled")
             await self.span_rec.close(self.root_span_id, status="err", error="cancelled")
+            return
+        except JobLeaseLost:
+            await self.span_rec.close(self.root_span_id, status="err", error="lease_lost")
             return
         except Exception as e:
             log.exception("Job {} 执行异常", self.job.id)
-            await dao.finish_job(self.job.id, "failed", error=str(e))
+            await self._finish_job("failed", error=str(e))
             await self.span_rec.close(self.root_span_id, status="err", error=str(e))
             return
         await self.span_rec.close(self.root_span_id, status=self._terminal_span_status())
@@ -95,6 +118,7 @@ class WorkflowRunner:
     async def _drain_loop(self) -> None:
         """不断扫 pending 节点直到没有. 并行节点用 gather."""
         while True:
+            self._ownership_check()
             # 取消检查(M1 简单重查 DB status)
             job = await dao.get_job(self.job.id)
             if job and job.status == "cancelled":
@@ -117,14 +141,33 @@ class WorkflowRunner:
 
     async def _run_one(self, ni) -> None:
         """执行单个 NodeInstance."""
-        # 乐观锁占节点
-        claimed = await dao.claim_node_instance(ni.id)
-        if claimed == 0:
-            return  # 被别的 worker 抢了(M2), 跳过
-        await dao.update_job_checkpoint(self.job.id, ni.id)
+        self._ownership_check()
+        if self.worker_id is not None:
+            async with dao.owned_job_transaction(self.job.id, self.worker_id) as owned:
+                if not owned:
+                    raise JobLeaseLost(f"job {self.job.id} lease ownership lost")
+                claimed = await dao.claim_node_instance(ni.id)
+                if claimed == 0:
+                    return
+                await dao.update_job_checkpoint(self.job.id, ni.id)
+        else:
+            claimed = await dao.claim_node_instance(ni.id)
+            if claimed == 0:
+                return
+            await dao.update_job_checkpoint(self.job.id, ni.id)
         nd = self._node_by_id.get(ni.node_id)
         if nd is None:
-            await dao.finish_node_instance(ni.id, "failed", error=f"模板无节点定义 {ni.node_id}")
+            if self.worker_id is None:
+                await dao.finish_node_instance(
+                    ni.id, "failed", error=f"模板无节点定义 {ni.node_id}"
+                )
+            else:
+                async with dao.owned_job_transaction(self.job.id, self.worker_id) as owned:
+                    if not owned:
+                        raise JobLeaseLost(f"job {self.job.id} lease ownership lost")
+                    await dao.finish_node_instance(
+                        ni.id, "failed", error=f"模板无节点定义 {ni.node_id}"
+                    )
             return
 
         # 组装 ctx
@@ -159,6 +202,7 @@ class WorkflowRunner:
             log.exception("Node {} handler 异常", ni.node_id)
             result = NodeResult(status="failed", error=str(e))
 
+        self._ownership_check()
         duration = int((datetime.now(timezone.utc) - t0).total_seconds() * 1000)
         await self.span_rec.close(
             node_span, result.status if result.status == "succeeded" else "err",
@@ -166,7 +210,22 @@ class WorkflowRunner:
             error=result.error, duration_ms=duration,
         )
 
-        await self._apply_result(ni, nd, result)
+        if self.worker_id is None:
+            await self._apply_result(ni, nd, result)
+            return
+        async with dao.owned_job_transaction(self.job.id, self.worker_id) as owned:
+            if not owned:
+                raise JobLeaseLost(f"job {self.job.id} lease ownership lost")
+            await self._apply_result(ni, nd, result)
+
+    async def _finish_job(self, status: str, error: Optional[str] = None) -> None:
+        self._ownership_check()
+        if self.worker_id is None:
+            await dao.finish_job(self.job.id, status, error=error)
+            return
+        finished = await dao.finish_owned_job(self.job.id, self.worker_id, status, error=error)
+        if not finished:
+            raise JobLeaseLost(f"job {self.job.id} lease ownership lost")
 
     # ---- 3. 落结果 + 边推进 ----
 
@@ -213,7 +272,7 @@ class WorkflowRunner:
             elif ptype == "skip":
                 await self._schedule_downstream(ni, nd)
             else:  # abort
-                await dao.finish_job(self.job.id, "failed", error=result.error)
+                await self._finish_job("failed", error=result.error)
 
     async def _schedule_downstream(self, ni, nd: dict) -> None:
         """succeeded/skip 后, 按 edges 推进后续节点.
@@ -257,8 +316,7 @@ class WorkflowRunner:
         max_iter = policy.get("max_iter", nd.get("retry", 3))
         next_attempt = (ni.attempt or 0) + 1
         if next_attempt > max_iter:
-            await dao.finish_job(self.job.id, "failed",
-                                 error=f"{ni.node_id} 重试达上限 {max_iter}")
+            await self._finish_job("failed", error=f"{ni.node_id} 重试达上限 {max_iter}")
             return
         # fallback: 换 leaf
         leaf_ref = ni.leaf_ref
@@ -284,10 +342,10 @@ class WorkflowRunner:
         if any(n.status == "blocked" for n in all_nodes):
             return  # 等审批, 不标 succeeded
         if any(n.status == "failed" for n in all_nodes):
-            await dao.finish_job(self.job.id, "failed", error="节点失败")
+            await self._finish_job("failed", error="节点失败")
             return
         # 没有失败/blocked, 且所有该跑的都跑完 → succeeded
-        await dao.finish_job(self.job.id, "succeeded")
+        await self._finish_job("succeeded")
 
     def _terminal_span_status(self) -> str:
         return "ok"  # failed 路径已单独 close; 走到这里多为 succeeded/blocked

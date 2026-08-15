@@ -156,25 +156,23 @@ async def mw_enqueue_job(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]
         return  # 幂等短路过的, 不重复建
     job_id = ctx.job_id or generate_id("job_")
     run_id = generate_trace_id()
-    input_ref: Optional[str] = None
-    if ctx.input_payload:
-        input_ref = await dao.put_artefact(
-            job_id=job_id, node_instance_id="", node_id="__input__",
-            kind="input", payload=ctx.input_payload,
-        )
     extra: Optional[dict[str, Any]] = None
     if ctx.prompt_variant:
         extra = {"prompt_variant": ctx.prompt_variant}
         if ctx.prompt_variant_shadow:
             extra["prompt_variant_shadow"] = ctx.prompt_variant_shadow
-    job = await Job_create(
-        id=job_id, run_id=run_id, business=ctx.business,
-        template_code=ctx.template_code, template_version=ctx.template_version or 0,
-        status="queued", priority=ctx.priority,
-        trigger_source=ctx.trigger_source, trigger_ref=ctx.trigger_ref,
-        idempotency_key=ctx.idempotency_key, input_artefact_ref=input_ref,
-        extra=extra,
+    job, idempotent_hit = await dao.create_job_with_input(
+        job_fields={
+            "id": job_id, "run_id": run_id, "business": ctx.business,
+            "template_code": ctx.template_code, "template_version": ctx.template_version or 0,
+            "status": "queued", "priority": ctx.priority,
+            "trigger_source": ctx.trigger_source, "trigger_ref": ctx.trigger_ref,
+            "idempotency_key": ctx.idempotency_key, "extra": extra,
+        },
+        input_payload=ctx.input_payload,
     )
+    if idempotent_hit:
+        ctx.existing_job_id = job.id
     ctx.resolved_job = job
 
 

@@ -99,11 +99,16 @@ class DatabaseManager:
 
     async def close_all(self) -> None:
         for name, database in self._databases.items():
-            close_callable = getattr(database, "close", None)
+            close_callable = getattr(database, "aio_close", None)
+            if not callable(close_callable):
+                close_callable = getattr(database, "close", None)
             if callable(close_callable):
                 result = close_callable()
                 if inspect.isawaitable(result):
                     await result
+            sync_close = getattr(database, "close", None)
+            if callable(sync_close):
+                sync_close()
             log.info("已关闭 {} 数据库连接", name)
         self._databases.clear()
 
