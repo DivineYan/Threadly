@@ -31,14 +31,19 @@ logs_database_proxy = DatabaseProxy()
 
 # ==================== Base models ====================
 
+def _utcnow() -> datetime:
+    """callable default: 每次求值(避免 peewee default=固定值陷阱). 返 naive UTC(PG 存无tz)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 class OpsBaseModel(AioModel):
     """ops 库基础模型:自带时间戳(照搬 ir-ops GuardrailBaseModel 风格)."""
 
-    created_at = DateTimeField(default=datetime.now(timezone.utc))
-    updated_at = DateTimeField(default=datetime.now(timezone.utc))
+    created_at = DateTimeField(default=_utcnow)
+    updated_at = DateTimeField(default=_utcnow)
 
     def save(self, *args, **kwargs):  # type: ignore[override]
-        self.updated_at = datetime.now(timezone.utc)
+        self.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         return super().save(*args, **kwargs)
 
     class Meta:
@@ -48,8 +53,8 @@ class OpsBaseModel(AioModel):
 class GuardrailBaseModel(AioModel):
     """guardrail 库基础模型(沿用 ir-ops)."""
 
-    created_at = DateTimeField(default=datetime.now(timezone.utc))
-    updated_at = DateTimeField(default=datetime.now(timezone.utc))
+    created_at = DateTimeField(default=_utcnow)
+    updated_at = DateTimeField(default=_utcnow)
 
     def save(self, *args, **kwargs):  # type: ignore[override]
         self.updated_at = datetime.now(timezone.utc)

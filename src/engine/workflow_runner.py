@@ -195,6 +195,13 @@ class WorkflowRunner:
             )
             await dao.set_job_blocked(self.job.id, result.gate_reason)
 
+        elif result.status == "skipped":
+            # 跳过(如影子节点无 shadow variant): 标 skipped 不算失败, 推进下游不影响 Job 终态
+            await dao.finish_node_instance(
+                ni.id, "skipped", checkpoint_data=result.checkpoint_data,
+            )
+            await self._schedule_downstream(ni, nd)
+
         else:  # failed
             policy = nd.get("failure_policy", {})
             ptype = policy.get("type", "abort")
