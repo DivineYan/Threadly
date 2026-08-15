@@ -241,6 +241,83 @@ class PromptVariant(OpsBaseModel):
         )
 
 
+class ProductImport(OpsBaseModel):
+    """产品素材导入批次。"""
+
+    id = CharField(max_length=64, primary_key=True)
+    filename = CharField(max_length=255)
+    imported_count = IntegerField(default=0)
+    rejected_rows = BinaryJSONField(null=True)
+
+    class Meta:
+        table_name = "product_import"
+
+
+class Product(OpsBaseModel):
+    """实验可选产品及其供模型识别的素图。"""
+
+    id = CharField(max_length=64, primary_key=True)
+    import_id = CharField(max_length=64, null=True, index=True)
+    sku = CharField(max_length=128, unique=True)
+    name = CharField(max_length=255)
+    category = CharField(max_length=128, null=True)
+    market = CharField(max_length=20, null=True)
+    source_image_data_url = TextField(null=True)
+    is_active = BooleanField(default=True)
+
+    class Meta:
+        table_name = "product"
+
+
+class PromptExperiment(OpsBaseModel):
+    """一次冻结产品集和版本分流配置的 Prompt 实验。"""
+
+    id = CharField(max_length=64, primary_key=True)
+    prompt_id = CharField(max_length=64, index=True)
+    name = CharField(max_length=255)
+    mode = CharField(max_length=16)  # full/ab
+    arms = BinaryJSONField()
+    channel_ref = CharField(max_length=128, null=True)
+    status = CharField(max_length=32, default="queued")
+    collection_error = TextField(null=True)
+
+    class Meta:
+        table_name = "prompt_experiment"
+        indexes = ((('prompt_id', 'status'), False),)
+
+
+class ExperimentAssignment(OpsBaseModel):
+    """冻结的 SKU 分组和其生图 Job，重试时不重新分桶。"""
+
+    id = CharField(max_length=64, primary_key=True)
+    experiment_id = CharField(max_length=64, index=True)
+    product_id = CharField(max_length=64)
+    sku = CharField(max_length=128)
+    arm = CharField(max_length=64)
+    variant_id = CharField(max_length=64)
+    product_snapshot = BinaryJSONField()
+    job_id = CharField(max_length=64, null=True)
+    status = CharField(max_length=16, default="queued")
+    error = TextField(null=True)
+
+    class Meta:
+        table_name = "experiment_assignment"
+        indexes = ((('experiment_id', 'arm'), False),)
+
+
+class ExperimentMetricSnapshot(OpsBaseModel):
+    """按实验分组保存的真实业务指标快照。"""
+
+    id = CharField(max_length=64, primary_key=True)
+    experiment_id = CharField(max_length=64, index=True)
+    arm = CharField(max_length=64)
+    source = CharField(max_length=128)
+    metrics = BinaryJSONField()
+
+    class Meta:
+        table_name = "experiment_metric_snapshot"
+
+
 class AnalysisResult(OpsBaseModel):
     """分析结论表(M3, 决策③b). 血统三元组: 快照+口径+DAG."""
 
@@ -370,6 +447,11 @@ __all__ = [
     "Span",
     "Prompt",
     "PromptVariant",
+    "ProductImport",
+    "Product",
+    "PromptExperiment",
+    "ExperimentAssignment",
+    "ExperimentMetricSnapshot",
     "AnalysisResult",
     "Comment",
     "SchemaVersion",
