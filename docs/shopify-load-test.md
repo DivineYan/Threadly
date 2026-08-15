@@ -57,8 +57,11 @@ python scripts/shopify_load_test.py --orders 5000 --concurrency 100 --duplicate-
 `--duplicate-rate 0.10` 表示额外模拟 10% 的 Shopify 重复投递。每轮同时记录数据库 CPU、连接数、
 队列积压量和 Worker CPU；当成功率下降、P95 急升或积压无法回落时，上一档是更可信的稳定容量。
 
-端到端延迟由压测客户端的单调时钟测量（发出 Webhook 到观察到终态），避免数据库无时区字段在
-UTC 与本地时区之间直接相减产生固定偏差。
+延迟直接使用 Job 服务端生命周期时间计算，避免客户端轮询顺序污染尾延迟：
+
+- `queue_p95`：`created_at → started_at`，表示排队等待 Worker 领取的时间。
+- `execution_p95`：`started_at → finished_at`，表示 Workflow 实际执行时间。
+- `end_to_end_p95`：`created_at → finished_at`，表示服务端端到端处理时间。
 
 简历只使用持续多轮稳定的结果，写成：
 

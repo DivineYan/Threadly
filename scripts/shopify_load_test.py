@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime
 import json
 import math
 import random
@@ -56,6 +57,20 @@ def duplicate_job_count(event_job_pairs: list[tuple[str, str]]) -> int:
     return sum(max(0, len(job_ids) - 1) for job_ids in jobs_by_event.values())
 
 
+def job_latency_ms(job: dict[str, Any]) -> dict[str, float] | None:
+    timestamps = [job.get(name) for name in ("created_at", "started_at", "finished_at")]
+    if not all(timestamps):
+        return None
+    created_at, started_at, finished_at = (
+        datetime.fromisoformat(value) for value in timestamps
+    )
+    return {
+        "queue": (started_at - created_at).total_seconds() * 1000,
+        "execution": (finished_at - started_at).total_seconds() * 1000,
+        "end_to_end": (finished_at - created_at).total_seconds() * 1000,
+    }
+
+
 def summarize(
     *,
     total_requests: int,
@@ -67,6 +82,8 @@ def summarize(
     ingress_seconds: float,
     completed: int,
     failed: int,
+    queue_latencies_ms: list[float],
+    execution_latencies_ms: list[float],
     end_to_end_latencies_ms: list[float],
     completion_seconds: float,
 ) -> dict[str, Any]:
@@ -92,6 +109,12 @@ def summarize(
             "webhook_p50": _percentile(request_latencies_ms, 0.50),
             "webhook_p95": _percentile(request_latencies_ms, 0.95),
             "webhook_p99": _percentile(request_latencies_ms, 0.99),
+            "queue_p50": _percentile(queue_latencies_ms, 0.50),
+            "queue_p95": _percentile(queue_latencies_ms, 0.95),
+            "queue_p99": _percentile(queue_latencies_ms, 0.99),
+            "execution_p50": _percentile(execution_latencies_ms, 0.50),
+            "execution_p95": _percentile(execution_latencies_ms, 0.95),
+            "execution_p99": _percentile(execution_latencies_ms, 0.99),
             "end_to_end_p50": _percentile(end_to_end_latencies_ms, 0.50),
             "end_to_end_p95": _percentile(end_to_end_latencies_ms, 0.95),
             "end_to_end_p99": _percentile(end_to_end_latencies_ms, 0.99),
@@ -120,7 +143,7 @@ async def run_load(
     events = build_events(order_count, duplicate_rate, seed)
     semaphore = asyncio.Semaphore(concurrency)
     request_latencies: list[float] = []
-    job_started_at: dict[str, float] = {}
+    job_ids: set[str] = set()
     responses: list[dict[str, Any]] = []
 
     async with httpx.AsyncClient(base_url=api_url, timeout=30) as client:
@@ -137,7 +160,7 @@ async def run_load(
                         body.update(accepted=True, event_id=event["event_id"])
                         job_id = body.get("job_id")
                         if job_id:
-                            job_started_at.setdefault(job_id, started)
+                            job_ids.add(job_id)
                         responses.append(body)
                     else:
                         responses.append({"accepted": False, "status": response.status_code})
@@ -149,8 +172,10 @@ async def run_load(
         ingress_seconds = time.perf_counter() - ingress_started
 
         statuses: dict[str, str] = {}
+        queue_latencies: list[float] = []
+        execution_latencies: list[float] = []
         finished_latencies: list[float] = []
-        pending = set(job_started_at)
+        pending = set(job_ids)
         deadline = time.perf_counter() + timeout_seconds
         poll_semaphore = asyncio.Semaphore(min(concurrency, 100))
 
@@ -171,9 +196,11 @@ async def run_load(
                 if status in TERMINAL_STATES:
                     statuses[job_id] = status
                     pending.remove(job_id)
-                    finished_latencies.append(
-                        (time.perf_counter() - job_started_at[job_id]) * 1000
-                    )
+                    latency = job_latency_ms(job)
+                    if latency is not None:
+                        queue_latencies.append(latency["queue"])
+                        execution_latencies.append(latency["execution"])
+                        finished_latencies.append(latency["end_to_end"])
             if pending:
                 await asyncio.sleep(0.2)
         completion_seconds = time.perf_counter() - ingress_started
@@ -197,6 +224,8 @@ async def run_load(
         ingress_seconds=ingress_seconds,
         completed=completed,
         failed=failed,
+        queue_latencies_ms=queue_latencies,
+        execution_latencies_ms=execution_latencies,
         end_to_end_latencies_ms=finished_latencies,
         completion_seconds=completion_seconds,
     )

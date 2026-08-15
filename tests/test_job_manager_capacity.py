@@ -51,3 +51,52 @@ def test_job_manager_claims_only_available_capacity_and_retains_tasks(monkeypatc
         assert manager._running_tasks == set()
 
     asyncio.run(scenario())
+
+
+def test_job_manager_refills_slot_immediately_after_task_finishes(monkeypatch):
+    async def scenario():
+        release_first = asyncio.Event()
+        first_started = asyncio.Event()
+        second_started = asyncio.Event()
+        jobs = [
+            SimpleNamespace(id="job-1", template_code="flow"),
+            SimpleNamespace(id="job-2", template_code="flow"),
+        ]
+
+        async def claim(worker_id, limit, lease_seconds):
+            return [jobs.pop(0)] if jobs else []
+
+        async def get_template(template_code):
+            return SimpleNamespace(code=template_code)
+
+        class Runner:
+            def __init__(self, job, template, **kwargs):
+                self.job = job
+
+            async def run(self):
+                if self.job.id == "job-1":
+                    first_started.set()
+                    await release_first.wait()
+                else:
+                    second_started.set()
+
+        monkeypatch.setattr(job_manager_module.dao, "claim_queued_jobs", claim)
+        monkeypatch.setattr(job_manager_module.dao, "get_active_template", get_template)
+        monkeypatch.setattr(job_manager_module, "WorkflowRunner", Runner)
+
+        manager = JobManager(
+            EngineSettings(
+                slot_pool_size=1,
+                claim_batch_size=1,
+                queue_poll_interval_seconds=60,
+            )
+        )
+        await manager.start()
+        try:
+            await asyncio.wait_for(first_started.wait(), timeout=0.2)
+            release_first.set()
+            await asyncio.wait_for(second_started.wait(), timeout=0.2)
+        finally:
+            await manager.stop()
+
+    asyncio.run(scenario())

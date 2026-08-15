@@ -28,6 +28,7 @@ class JobManager:
         self.slot_pool: SlotPool = SinglePool(engine_settings.slot_pool_size)
         self.worker_id = f"worker-{uuid4().hex}"
         self._stop = asyncio.Event()
+        self._wake = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
         self._running_tasks: set[asyncio.Task] = set()
 
@@ -62,16 +63,24 @@ class JobManager:
     async def _loop(self) -> None:
         interval = self.settings.queue_poll_interval_seconds
         while not self._stop.is_set():
+            self._wake.clear()
             try:
-                await self._poll_once()
+                claimed = await self._poll_once()
             except Exception:
                 log.exception("JobManager 轮询异常")
-            await asyncio.sleep(interval)
+                claimed = 0
+            if claimed:
+                await asyncio.sleep(0)
+                continue
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=interval)
+            except TimeoutError:
+                pass
 
-    async def _poll_once(self) -> None:
+    async def _poll_once(self) -> int:
         capacity = min(self.slot_pool.available(), self.settings.claim_batch_size)
         if capacity <= 0:
-            return
+            return 0
         jobs = await dao.claim_queued_jobs(
             self.worker_id,
             limit=capacity,
@@ -80,7 +89,12 @@ class JobManager:
         for job in jobs:
             task = asyncio.create_task(self._run_claimed_job(job))
             self._running_tasks.add(task)
-            task.add_done_callback(self._running_tasks.discard)
+            task.add_done_callback(self._on_task_done)
+        return len(jobs)
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        self._running_tasks.discard(task)
+        self._wake.set()
 
     async def _run_claimed_job(self, job) -> None:
         """Run a job already atomically claimed for this worker."""
