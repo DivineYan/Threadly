@@ -32,6 +32,20 @@ Content-Type: application/json
 
 ## 3. 运行阶梯压测
 
+压测前确认声明值和数据库真实值一致：
+
+```sql
+SHOW max_connections;
+
+SELECT datname, count(*)
+FROM pg_stat_activity
+GROUP BY datname
+ORDER BY datname;
+```
+
+启动日志应显示 API/Worker 只初始化 `ops`、`guardrail`，并输出连接预算和池的
+`min_size/max_size/used/free`，不得出现数据库地址或凭据。
+
 先预热，再逐级增加订单数和并发，不要一开始只测单个极端值：
 
 ```powershell
