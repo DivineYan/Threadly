@@ -28,7 +28,7 @@ from src.engine.scheduler.base import DbPollScheduler
 
 async def main() -> None:
     settings = get_settings()
-    db_manager = init_database(settings)
+    db_manager = init_database(settings, databases=("ops", "guardrail"))
     # 迁移由 `python -m src.database.migrate` 单独跑, worker 只连库
 
     mgr = JobManager(settings.engine)

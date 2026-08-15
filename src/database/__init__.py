@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Collection
 from typing import Dict, Optional
 
 import peewee_async
@@ -42,18 +43,32 @@ class DatabaseManager:
         self._databases: Dict[str, peewee_async.PostgresqlDatabase] = {}
         self._settings: Optional[Settings] = None
 
-    def initialize(self, settings: Settings) -> None:
+    def initialize(
+        self,
+        settings: Settings,
+        databases: Collection[str] | None = None,
+    ) -> None:
         self._settings = settings
-        self._init_database("ops", settings.ops_database)
-        self._init_database("guardrail", settings.guardrail_database)
-        self._init_database("auth", settings.auth_database)
-        self._init_database("logs", settings.logs_database)
+        database_settings = {
+            "ops": settings.ops_database,
+            "guardrail": settings.guardrail_database,
+            "auth": settings.auth_database,
+            "logs": settings.logs_database,
+        }
+        database_proxies = {
+            "ops": ops_database_proxy,
+            "guardrail": guardrail_database_proxy,
+            "auth": auth_database_proxy,
+            "logs": logs_database_proxy,
+        }
+        selected = tuple(databases) if databases is not None else tuple(database_settings)
+        unknown = set(selected) - set(database_settings)
+        if unknown:
+            raise ValueError(f"unknown database: {', '.join(sorted(unknown))}")
 
-        # 绑定代理
-        ops_database_proxy.initialize(self._databases["ops"])
-        guardrail_database_proxy.initialize(self._databases["guardrail"])
-        auth_database_proxy.initialize(self._databases["auth"])
-        logs_database_proxy.initialize(self._databases["logs"])
+        for name in selected:
+            database = self._init_database(name, database_settings[name])
+            database_proxies[name].initialize(database)
 
     def _init_database(
         self, name: str, db_settings: DatabaseSettings
@@ -126,10 +141,13 @@ class DatabaseManager:
 _db_manager: Optional[DatabaseManager] = None
 
 
-def init_database(settings: Settings) -> DatabaseManager:
+def init_database(
+    settings: Settings,
+    databases: Collection[str] | None = None,
+) -> DatabaseManager:
     global _db_manager
     _db_manager = DatabaseManager()
-    _db_manager.initialize(settings)
+    _db_manager.initialize(settings, databases=databases)
     return _db_manager
 
 

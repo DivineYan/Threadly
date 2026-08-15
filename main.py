@@ -28,7 +28,7 @@ settings = get_settings()
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage application lifespan: init DB only. 迁移由 `python -m src.database.migrate` 单独跑."""
     app.state.settings = settings
-    app.state.db_manager = init_database(settings)
+    app.state.db_manager = init_database(settings, databases=("ops", "guardrail"))
     log.info("Cogniflow API started on port {}", settings.server.port)
     try:
         yield

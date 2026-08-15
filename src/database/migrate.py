@@ -14,7 +14,7 @@ from src.database import init_database, run_all_migrations, close_database
 
 def main() -> None:
     settings = get_settings()
-    db_manager = init_database(settings)
+    db_manager = init_database(settings, databases=("ops", "guardrail"))
     run_all_migrations(db_manager)
     log.info("迁移完成")
     # DatabaseManager.close_all 是 async, 这里同步退出进程, 连接随进程关闭
