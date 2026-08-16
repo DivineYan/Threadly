@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 from typing import Any, Optional, Sequence
-from peewee import IntegrityError
+from psycopg2.extras import Json
 
 from src.database.models import Artefact, Job, NodeInstance, Span, WorkflowTemplate
 from src.database import get_ops_database
@@ -173,7 +173,8 @@ async def create_job_with_input(
 ) -> tuple[Job, bool]:
     """Create Job and input artefact atomically; return existing Job on idem conflict."""
     database = get_ops_database()
-    try:
+    idempotency_key = job_fields.get("idempotency_key")
+    if idempotency_key is None:
         async with database.aio_atomic():
             job = await Job.aio_create(**job_fields)
             if input_payload:
@@ -187,14 +188,61 @@ async def create_job_with_input(
                 await Job.update(input_artefact_ref=input_ref).where(Job.id == job.id).aio_execute()
                 job.input_artefact_ref = input_ref
             return job, False
-    except IntegrityError:
-        idempotency_key = job_fields.get("idempotency_key")
-        if not idempotency_key:
-            raise
-        existing = await find_job_by_idempotency_key(idempotency_key)
-        if existing is None:
-            raise
-        return existing, True
+
+    async def fetch_job(database, cursor):  # noqa: ARG001
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        columns = [column.name for column in cursor.description]
+        return Job(**dict(zip(columns, row)))
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with database.aio_atomic():
+        job = await database.aio_execute_sql(
+            """
+            INSERT INTO job (
+                id, run_id, business, template_code, template_version, status,
+                priority, trigger_source, trigger_ref, idempotency_key, extra,
+                created_at, updated_at, available_at, attempt
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
+            ON CONFLICT (idempotency_key) DO NOTHING
+            RETURNING *
+            """,
+            (
+                job_fields["id"],
+                job_fields["run_id"],
+                job_fields["business"],
+                job_fields["template_code"],
+                job_fields["template_version"],
+                job_fields["status"],
+                job_fields["priority"],
+                job_fields["trigger_source"],
+                job_fields.get("trigger_ref"),
+                idempotency_key,
+                Json(job_fields.get("extra")),
+                now,
+                now,
+                now,
+            ),
+            fetch_results=fetch_job,
+        )
+        if job is None:
+            existing = await find_job_by_idempotency_key(idempotency_key)
+            if existing is None:
+                raise RuntimeError("idempotency conflict did not return an existing Job")
+            return existing, True
+        if input_payload:
+            input_ref = await put_artefact(
+                job_id=job.id,
+                node_instance_id="",
+                node_id="__input__",
+                kind="input",
+                payload=input_payload,
+            )
+            await Job.update(input_artefact_ref=input_ref).where(Job.id == job.id).aio_execute()
+            job.input_artefact_ref = input_ref
+        return job, False
 
 async def fetch_queued_jobs(limit: int = 20) -> Sequence[Job]:
     """拉待执行作业(按 priority 升序, M1 数字小优先)."""

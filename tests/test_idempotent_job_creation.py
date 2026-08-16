@@ -41,7 +41,9 @@ def test_concurrent_idempotent_creates_return_one_job_and_one_input_artefact():
                 create(job_fields=fields("b"), input_payload={"value": 1}),
             )
             jobs = await Job.select().where(Job.idempotency_key == key).aio_execute()
-            artefacts = await Artefact.select().where(Artefact.job_id == jobs[0].id).aio_execute()
+            artefacts = await Artefact.select().where(
+                Artefact.job_id.in_([f"job-{token}-a", f"job-{token}-b"])
+            ).aio_execute()
             assert first[0].id == second[0].id == jobs[0].id
             assert sorted([first[1], second[1]]) == [False, True]
             assert len(jobs) == 1

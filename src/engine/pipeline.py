@@ -5,7 +5,7 @@
 作业完成后(异步): OutputGuard(留位M2) → Tagging(留位) → Audit(留位)
 M1 中间件顺序写死组装; 接口预埋动态装配(M2).
 
-幂等: IdempotencyCheck 命中已存在 Job → 不调 next → 直接返回已存在 Job.
+幂等: Job 唯一键原子处理并发重复投递, EnqueueJob 返回已存在 Job.
 模板解析: TemplateResolve 查 WorkflowTemplate + 绑定 template_version 到 ctx.
 错: 抛 AbortPipeline(reason) 短路, 转 HTTP 409/400.
 """
@@ -15,8 +15,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
-
-from loguru import logger as log
 
 from src.engine import dao
 from src.utils import generate_id, generate_trace_id
@@ -89,14 +87,7 @@ async def mw_rate_limit(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]]
 
 
 async def mw_idempotency(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]]) -> None:
-    """幂等检查(§9.1): 同 idempotency_key 已有 Job → 短路返回已存在."""
-    if ctx.idempotency_key:
-        existing = await dao.find_job_by_idempotency_key(ctx.idempotency_key)
-        if existing is not None:
-            ctx.existing_job_id = existing.id
-            ctx.resolved_job = existing
-            log.info("幂等命中 key={}, 返回已存在 job={}", ctx.idempotency_key, existing.id)
-            return  # 短路, 不 enqueue
+    """Defer idempotency serialization to the Job unique constraint."""
     await nxt()
 
 
