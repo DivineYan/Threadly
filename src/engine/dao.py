@@ -27,6 +27,15 @@ class RecoveryResult:
     reset_nodes: int
 
 
+@dataclass(frozen=True)
+class FencedNodeCompletion:
+    """Committed result of one lease-fenced node completion statement."""
+
+    out_artefact_ref: Optional[str]
+    created_node_ids: tuple[str, ...]
+    created_nodes: tuple[dict[str, Any], ...] = ()
+
+
 @asynccontextmanager
 async def owned_job_transaction(job_id: str, worker_id: str) -> AsyncIterator[bool]:
     """Fence orchestration writes by locking a currently owned Job row."""
@@ -197,17 +206,33 @@ async def create_job_with_input(
         return Job(**dict(zip(columns, row)))
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
+    input_ref = generate_id("art_") if input_payload is not None else None
     async with database.aio_atomic():
         job = await database.aio_execute_sql(
             """
-            INSERT INTO job (
-                id, run_id, business, template_code, template_version, status,
-                priority, trigger_source, trigger_ref, idempotency_key, extra,
-                created_at, updated_at, available_at, attempt
+            WITH created AS (
+                INSERT INTO job (
+                    id, run_id, business, template_code, template_version, status,
+                    priority, trigger_source, trigger_ref, idempotency_key, extra,
+                    input_artefact_ref, created_at, updated_at, available_at, attempt
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, 0
+                )
+                ON CONFLICT (idempotency_key) DO NOTHING
+                RETURNING *
+            ), input_artefact AS (
+                INSERT INTO artefact (
+                    ref, job_id, node_instance_id, node_id, kind, storage,
+                    payload, url, content_type, created_at, updated_at
+                )
+                SELECT %s, created.id, '', '__input__', 'input', 'inline',
+                       %s, NULL, 'application/json', NOW(), NOW()
+                FROM created
+                WHERE %s
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
-            ON CONFLICT (idempotency_key) DO NOTHING
-            RETURNING *
+            SELECT * FROM created
             """,
             (
                 job_fields["id"],
@@ -221,9 +246,13 @@ async def create_job_with_input(
                 job_fields.get("trigger_ref"),
                 idempotency_key,
                 Json(job_fields.get("extra")),
+                input_ref,
                 now,
                 now,
                 now,
+                input_ref,
+                Json(input_payload) if input_payload is not None else None,
+                input_payload is not None,
             ),
             fetch_results=fetch_job,
         )
@@ -232,16 +261,6 @@ async def create_job_with_input(
             if existing is None:
                 raise RuntimeError("idempotency conflict did not return an existing Job")
             return existing, True
-        if input_payload is not None:
-            input_ref = await put_artefact(
-                job_id=job.id,
-                node_instance_id="",
-                node_id="__input__",
-                kind="input",
-                payload=input_payload,
-            )
-            await Job.update(input_artefact_ref=input_ref).where(Job.id == job.id).aio_execute()
-            job.input_artefact_ref = input_ref
         return job, False
 
 async def fetch_queued_jobs(limit: int = 20) -> Sequence[Job]:
@@ -420,6 +439,184 @@ async def finish_node_instance(
     )
 
 
+async def complete_owned_node(
+    job_id: str,
+    worker_id: str,
+    node_instance_id: str,
+    *,
+    status: str,
+    out_artefact_kind: Optional[str] = None,
+    out_artefact_payload: Optional[dict[str, Any]] = None,
+    out_artefact_url: Optional[str] = None,
+    checkpoint_data: Optional[dict[str, Any]] = None,
+    error: Optional[str] = None,
+    duration_ms: Optional[int] = None,
+    downstream: Sequence[dict[str, Any]] = (),
+) -> Optional[FencedNodeCompletion]:
+    """Atomically fence, persist a node result, and create now-runnable children.
+
+    The Job row lock is the serialization point for concurrent parent completions.
+    A stale owner returns ``None`` without making any visible write.
+    """
+    prepared_downstream = [
+        {
+            "id": item.get("id") or generate_id("ni_"),
+            "node_id": item["node_id"],
+            "kind": item["kind"],
+            "leaf_ref": item.get("leaf_ref"),
+            "leaf_action": item.get("leaf_action"),
+            "parent_node_ids": item["parent_node_ids"],
+        }
+        for item in downstream
+    ]
+    out_ref = generate_id("art_") if out_artefact_kind else None
+
+    async def fetch_completion(database, cursor):  # noqa: ARG001
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return FencedNodeCompletion(
+            out_artefact_ref=row[0],
+            created_node_ids=tuple(item["id"] for item in (row[1] or ())),
+            created_nodes=tuple(row[1] or ()),
+        )
+
+    return await get_ops_database().aio_execute_sql(
+        """
+        WITH owned AS MATERIALIZED (
+            SELECT id FROM job
+            WHERE id = %s AND status = 'running' AND worker_id = %s
+              AND lease_until >= NOW()
+            FOR UPDATE
+        ), target_node AS MATERIALIZED (
+            SELECT n.job_id, n.node_id
+            FROM node_instance AS n
+            JOIN owned AS o ON o.id = n.job_id
+            WHERE n.id = %s AND n.status = 'running'
+        ), artefact AS (
+            INSERT INTO artefact (
+                ref, job_id, node_instance_id, node_id, kind, storage,
+                payload, url, content_type, created_at, updated_at
+            )
+            SELECT %s, target_node.job_id, %s, target_node.node_id, %s, %s, %s, %s, %s, NOW(), NOW()
+            FROM target_node
+            WHERE %s
+            RETURNING ref
+        ), finished AS (
+            UPDATE node_instance AS n
+            SET status = %s,
+                out_artefact_ref = (SELECT ref FROM artefact),
+                checkpoint_data = %s,
+                error = %s,
+                duration_ms = %s,
+                finished_at = NOW(),
+                updated_at = NOW()
+            FROM owned AS o
+            WHERE n.id = %s AND n.job_id = o.id AND n.status = 'running'
+            RETURNING n.id, n.job_id
+        ), checkpoint AS (
+            UPDATE job AS j
+            SET current_node_instance_id = f.id, updated_at = NOW()
+            FROM finished AS f
+            WHERE j.id = f.job_id
+            RETURNING j.id
+        ), requested AS (
+            SELECT DISTINCT ON (item.node_id)
+                item.id, item.node_id, item.kind, item.leaf_ref, item.leaf_action,
+                item.parent_node_ids
+            FROM jsonb_to_recordset(%s::jsonb) AS item(
+                id text, node_id text, kind text, leaf_ref text, leaf_action text,
+                parent_node_ids jsonb
+            )
+            ORDER BY item.node_id
+        ), created AS (
+            INSERT INTO node_instance (
+                id, job_id, node_id, kind, status, attempt, in_artefact_refs,
+                leaf_ref, leaf_action, created_at, updated_at
+            )
+            SELECT requested.id, checkpoint.id, requested.node_id, requested.kind,
+                   'pending', 0, COALESCE(parents.refs, '[]'::jsonb),
+                   requested.leaf_ref, requested.leaf_action, NOW(), NOW()
+            FROM requested
+            CROSS JOIN checkpoint
+            CROSS JOIN LATERAL (
+                SELECT
+                    bool_and(
+                        CASE WHEN parent.node_id = (SELECT node_id FROM target_node)
+                             THEN %s = 'succeeded'
+                             ELSE latest.status = 'succeeded'
+                        END
+                    ) AS all_succeeded,
+                    jsonb_agg(
+                        CASE WHEN parent.node_id = (SELECT node_id FROM target_node)
+                             THEN (SELECT ref FROM artefact)
+                             ELSE latest.out_artefact_ref
+                        END ORDER BY parent.ord
+                    ) FILTER (
+                        WHERE CASE WHEN parent.node_id = (SELECT node_id FROM target_node)
+                                   THEN (SELECT ref FROM artefact)
+                                   ELSE latest.out_artefact_ref
+                              END IS NOT NULL
+                    ) AS refs
+                FROM jsonb_array_elements_text(requested.parent_node_ids)
+                     WITH ORDINALITY AS parent(node_id, ord)
+                LEFT JOIN LATERAL (
+                    SELECT prior.status, prior.out_artefact_ref
+                    FROM node_instance AS prior
+                    WHERE prior.job_id = checkpoint.id AND prior.node_id = parent.node_id
+                    ORDER BY prior.attempt DESC, prior.created_at DESC
+                    LIMIT 1
+                ) AS latest ON TRUE
+            ) AS parents
+            WHERE parents.all_succeeded IS TRUE
+              AND NOT EXISTS (
+                  SELECT 1 FROM node_instance AS existing
+                  WHERE existing.job_id = checkpoint.id
+                    AND existing.node_id = requested.node_id
+                    AND existing.attempt = 0
+              )
+            RETURNING id, node_id, kind, status, attempt, iteration,
+                      in_artefact_refs, leaf_ref, leaf_action
+        )
+        SELECT
+            (SELECT ref FROM artefact) AS out_artefact_ref,
+            COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                    'id', id, 'node_id', node_id, 'kind', kind, 'status', status,
+                    'attempt', attempt, 'iteration', iteration,
+                    'in_artefact_refs', in_artefact_refs,
+                    'leaf_ref', leaf_ref, 'leaf_action', leaf_action
+                )) FROM created
+            ), '[]'::jsonb) AS created_nodes
+        FROM checkpoint
+        """,
+        (
+            job_id,
+            worker_id,
+            node_instance_id,
+            out_ref,
+            node_instance_id,
+            out_artefact_kind,
+            "inline" if out_artefact_payload is not None else "blob_url",
+            Json(out_artefact_payload) if out_artefact_payload is not None else None,
+            out_artefact_url,
+            "application/json",
+            out_artefact_kind is not None,
+            status,
+            Json(checkpoint_data) if checkpoint_data is not None else None,
+            error,
+            duration_ms,
+            node_instance_id,
+            Json(prepared_downstream),
+            # Current node uses the result CTE because data-modifying CTE writes
+            # are not visible through the statement snapshot's base-table reads.
+            # Other parents use their latest committed retry attempt.
+            status,
+        ),
+        fetch_results=fetch_completion,
+    )
+
+
 async def get_node_instance(ni_id: str) -> Optional[NodeInstance]:
     return await NodeInstance.aio_get_or_none(NodeInstance.id == ni_id)
 
@@ -539,10 +736,10 @@ async def write_span(
 
 
 __all__ = [
-    "RecoveryResult", "owned_job_transaction", "claim_queued_jobs", "renew_job_lease", "recover_expired_jobs", "create_job_with_input", "fetch_queued_jobs", "claim_job", "finish_job", "finish_owned_job", "get_job", "get_job_by_run",
+    "RecoveryResult", "FencedNodeCompletion", "owned_job_transaction", "claim_queued_jobs", "renew_job_lease", "recover_expired_jobs", "create_job_with_input", "fetch_queued_jobs", "claim_job", "finish_job", "finish_owned_job", "get_job", "get_job_by_run",
     "find_job_by_idempotency_key", "get_active_template",
     "create_node_instance", "fetch_runnable_nodes", "claim_node_instance", "claim_owned_node",
-    "finish_node_instance", "get_node_instance", "get_nodes_for_job",
+    "finish_node_instance", "complete_owned_node", "get_node_instance", "get_nodes_for_job",
     "reset_running_nodes", "update_job_checkpoint", "set_job_blocked",
     "put_artefact", "get_artefact", "resolve_artefacts",
     "write_span",

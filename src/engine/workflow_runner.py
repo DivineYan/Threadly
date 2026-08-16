@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
 from loguru import logger as log
@@ -60,14 +61,15 @@ class WorkflowRunner:
             return
         if self.worker_id is None:
             recovered = await dao.reset_running_nodes(self.job.id)
+            await self._load_runtime_state()
             await self._seed_start_nodes()
         else:
             async with dao.owned_job_transaction(self.job.id, self.worker_id) as owned:
                 if not owned:
                     return
                 recovered = await dao.reset_running_nodes(self.job.id)
+                await self._load_runtime_state()
                 await self._seed_start_nodes()
-        await self._load_runtime_state()
         # 根 span
         self.root_span_id = await self.span_rec.open(
             name=f"job:{self.job.id}", kind="node",
@@ -102,8 +104,7 @@ class WorkflowRunner:
 
     async def _seed_start_nodes(self) -> list[Any]:
         """为无入边的节点建 pending NodeInstance(若尚未存在)."""
-        existing = await dao.get_nodes_for_job(self.job.id)
-        existing_node_ids = {n.node_id for n in existing}
+        existing_node_ids = set(self._runtime_nodes)
         # 入度=0 的节点 = 不是任何 edge 的 to
         has_incoming = {e["to"] for e in self.edges_def}
         start_nodes = [n for n in self.nodes_def if n["node_id"] not in has_incoming]
@@ -111,13 +112,15 @@ class WorkflowRunner:
         for nd in start_nodes:
             if nd["node_id"] in existing_node_ids:
                 continue
-            created.append(await dao.create_node_instance(
+            node = await dao.create_node_instance(
                 job_id=self.job.id, node_id=nd["node_id"], kind=nd["kind"],
                 in_artefact_refs=[self.job.input_artefact_ref] if self.job.input_artefact_ref else [],
                 leaf_ref=nd.get("leaf_config", {}).get("leaf_ref"),
                 leaf_action=nd.get("leaf_config", {}).get("action"),
                 status="pending",
-            ))
+            )
+            created.append(node)
+            self._record_created_node(node)
         return created
 
     async def _load_runtime_state(self) -> None:
@@ -241,6 +244,9 @@ class WorkflowRunner:
         if self.worker_id is None:
             await self._apply_result(ni, nd, result)
             return
+        if result.status == "succeeded":
+            await self._apply_owned_success(ni, nd, result)
+            return
         async with dao.owned_job_transaction(self.job.id, self.worker_id) as owned:
             if not owned:
                 raise JobLeaseLost(f"job {self.job.id} lease ownership lost")
@@ -260,6 +266,68 @@ class WorkflowRunner:
         self.job.status = status
 
     # ---- 3. 落结果 + 边推进 ----
+
+    def _downstream_specs(self, ni: Any) -> list[dict[str, Any]]:
+        """Describe potential success children; PostgreSQL verifies their parents atomically."""
+        downstream: dict[str, dict[str, Any]] = {}
+        for edge in self.edges_def:
+            if edge["from"] != ni.node_id or edge["type"] != "seq":
+                continue
+            condition = edge.get("condition")
+            if condition and not _eval_condition(condition, {"node_id": ni.node_id}):
+                continue
+            to_id = edge["to"]
+            target = self._node_by_id[to_id]
+            parents = [
+                parent_edge["from"]
+                for parent_edge in self.edges_def
+                if parent_edge["to"] == to_id and parent_edge["type"] == "seq"
+            ]
+            downstream[to_id] = {
+                "node_id": to_id,
+                "kind": target["kind"],
+                "leaf_ref": target.get("leaf_config", {}).get("leaf_ref"),
+                "leaf_action": target.get("leaf_config", {}).get("action"),
+                "parent_node_ids": parents,
+            }
+        return list(downstream.values())
+
+    def _record_completion_children(self, completion: dao.FencedNodeCompletion) -> None:
+        """Project only child rows that the completion statement committed."""
+        for item in completion.created_nodes:
+            self._record_created_node(SimpleNamespace(
+                id=item["id"],
+                job_id=self.job.id,
+                node_id=item["node_id"],
+                kind=item["kind"],
+                status=item["status"],
+                attempt=item["attempt"],
+                iteration=item.get("iteration"),
+                created_at=datetime.now(timezone.utc),
+                in_artefact_refs=item.get("in_artefact_refs") or [],
+                out_artefact_ref=None,
+                checkpoint_data=None,
+                leaf_ref=item.get("leaf_ref"),
+                leaf_action=item.get("leaf_action"),
+            ))
+
+    async def _apply_owned_success(self, ni: Any, nd: dict[str, Any], result: NodeResult) -> None:
+        """Persist an owned success and schedule its children in one fenced statement."""
+        completion = await dao.complete_owned_node(
+            self.job.id,
+            self.worker_id,
+            ni.id,
+            status="succeeded",
+            out_artefact_kind=result.out_artefact_kind,
+            out_artefact_payload=result.out_artefact_payload,
+            out_artefact_url=result.out_artefact_url,
+            checkpoint_data=result.checkpoint_data or ni.checkpoint_data,
+            downstream=self._downstream_specs(ni),
+        )
+        if completion is None:
+            raise JobLeaseLost(f"job {self.job.id} lease ownership lost")
+        self._record_finished_node(ni, "succeeded", completion.out_artefact_ref)
+        self._record_completion_children(completion)
 
     async def _apply_result(self, ni, nd: dict, result: NodeResult) -> None:
         """根据 handler 结果落 NodeInstance 状态 + 决定下一步(推进/循环/gate)."""

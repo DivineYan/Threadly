@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.engine import workflow_runner as runner_module
+from src.engine import dao
 from src.engine.node_handler import NodeResult
 
 
@@ -175,5 +176,58 @@ def test_retry_success_overrides_an_older_failed_attempt_for_finalization(monkey
         await runner._finalize()
 
         assert terminal_status == "succeeded"
+
+    asyncio.run(scenario())
+
+
+def test_worker_success_uses_fenced_completion_before_advancing_local_state(monkeypatch):
+    """Replacing the atomic completion with separate writes would call the old fence path."""
+    async def scenario():
+        node = _node("sync", status="pending")
+        recorded = []
+
+        async def claim_owned_node(job_id, worker_id, node_id):
+            return True
+
+        async def resolve_artefacts(refs):
+            return []
+
+        async def complete_owned_node(*args, **kwargs):
+            recorded.append((args, kwargs))
+            return dao.FencedNodeCompletion("art-sync", ())
+
+        class SuccessfulHandler:
+            async def run(self, ctx):
+                return NodeResult(
+                    status="succeeded", out_artefact_kind="result", out_artefact_payload={"ok": True}
+                )
+
+        class FakeSpans:
+            def __init__(self, run_id):
+                pass
+
+            async def open(self, **kwargs):
+                return "span"
+
+            async def close(self, *args, **kwargs):
+                return None
+
+        monkeypatch.setattr(runner_module.dao, "claim_owned_node", claim_owned_node)
+        monkeypatch.setattr(runner_module.dao, "resolve_artefacts", resolve_artefacts)
+        monkeypatch.setattr(runner_module.dao, "complete_owned_node", complete_owned_node)
+        monkeypatch.setattr(runner_module, "get_handler", lambda kind: SuccessfulHandler())
+        monkeypatch.setattr(runner_module, "SpanRecorder", FakeSpans)
+        job = SimpleNamespace(id="job-1", run_id="run-1", input_artefact_ref=None, extra=None)
+        template = SimpleNamespace(nodes=[{"node_id": "sync", "kind": "sync"}], edges=[])
+        runner = runner_module.WorkflowRunner(job, template, worker_id="worker-current")
+        runner.root_span_id = "root"
+        runner._record_created_node(node)
+
+        await runner._run_one(node)
+
+        assert node.status == "succeeded"
+        assert node.out_artefact_ref == "art-sync"
+        assert len(recorded) == 1
+        assert recorded[0][1]["downstream"] == []
 
     asyncio.run(scenario())
