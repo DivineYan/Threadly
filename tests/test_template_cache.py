@@ -80,11 +80,13 @@ def test_legacy_lookup_refreshes_when_a_different_version_is_requested():
 def test_template_cache_coalesces_concurrent_cold_loads():
     async def scenario():
         loads = 0
+        started = asyncio.Event()
         release = asyncio.Event()
 
         async def load(code):
             nonlocal loads
             loads += 1
+            started.set()
             await release.wait()
             return SimpleNamespace(
                 code=code,
@@ -96,7 +98,7 @@ def test_template_cache_coalesces_concurrent_cold_loads():
 
         cache = TemplateCache(loader=load)
         tasks = [asyncio.create_task(cache.get_active("fulfillment_v1")) for _ in range(5)]
-        await asyncio.sleep(0)
+        await asyncio.wait_for(started.wait(), timeout=1)
         assert loads == 1
 
         release.set()
