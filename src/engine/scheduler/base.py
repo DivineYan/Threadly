@@ -8,6 +8,7 @@ cron 解析用 croniter(轻量纯 Python).
 from __future__ import annotations
 
 import asyncio
+import copy
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import Optional
@@ -20,6 +21,7 @@ except ImportError:  # croniter 未装时退化: 不支持 cron, 只能手动触
     croniter = None  # type: ignore[assignment]
 
 from src.database.models import Job, Trigger, WorkflowTemplate
+from src.engine.template_cache import TemplateSnapshot
 from src.utils import generate_id, generate_trace_id
 
 
@@ -113,18 +115,25 @@ class DbPollScheduler(TriggerScheduler):
         run_id = generate_trace_id()
         params = (trigger.config or {}).get("params") or {}
         # 可选: 触发器指定 prompt_variant_id(cron 分析批指定口径)
-        extra: Optional[dict] = None
+        snapshot = TemplateSnapshot(
+            code=tpl.code,
+            version=tpl.version,
+            business=tpl.business,
+            nodes=copy.deepcopy(tpl.nodes),
+            edges=copy.deepcopy(tpl.edges),
+        )
+        extra: dict = {"workflow_snapshot": snapshot.to_dict()}
         pvid = params.get("prompt_variant_id")
         if pvid:
             from src.services import prompt_service as ps
             v = await ps.get_variant(pvid)
             if v:
                 p = await ps.get_prompt_by_id(v.prompt_id)
-                extra = {"prompt_variant": {
+                extra["prompt_variant"] = {
                     "prompt_id": v.prompt_id, "prompt_code": p.code if p else "",
                     "variant_id": v.id, "version": v.version, "body": v.body,
                     "rollout_status": v.rollout_status,
-                }}
+                }
         try:
             await Job.aio_create(
                 id=job_id, run_id=run_id, business=tpl.business,

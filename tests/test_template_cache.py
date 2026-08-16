@@ -51,3 +51,56 @@ def test_legacy_lookup_rejects_different_version():
         assert await cache.get_legacy("fulfillment_v1", 3) is None
 
     asyncio.run(scenario())
+
+
+def test_legacy_lookup_refreshes_when_a_different_version_is_requested():
+    async def scenario():
+        loads = 0
+
+        async def load(code):
+            nonlocal loads
+            loads += 1
+            return SimpleNamespace(
+                code=code,
+                version=loads,
+                business="fulfillment",
+                nodes=[],
+                edges=[],
+            )
+
+        cache = TemplateCache(loader=load)
+
+        assert (await cache.get_legacy("fulfillment_v1", 1)).version == 1
+        assert (await cache.get_legacy("fulfillment_v1", 2)).version == 2
+        assert loads == 2
+
+    asyncio.run(scenario())
+
+
+def test_template_cache_coalesces_concurrent_cold_loads():
+    async def scenario():
+        loads = 0
+        release = asyncio.Event()
+
+        async def load(code):
+            nonlocal loads
+            loads += 1
+            await release.wait()
+            return SimpleNamespace(
+                code=code,
+                version=1,
+                business="fulfillment",
+                nodes=[],
+                edges=[],
+            )
+
+        cache = TemplateCache(loader=load)
+        tasks = [asyncio.create_task(cache.get_active("fulfillment_v1")) for _ in range(5)]
+        await asyncio.sleep(0)
+        assert loads == 1
+
+        release.set()
+        snapshots = await asyncio.gather(*tasks)
+        assert [snapshot.version for snapshot in snapshots] == [1] * 5
+
+    asyncio.run(scenario())
