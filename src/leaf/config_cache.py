@@ -112,6 +112,8 @@ class LeafConfigCache:
         code: str,
         task: asyncio.Task[LeafStaticConfig | None],
     ) -> None:
+        if not task.cancelled():
+            task.exception()
         if self._inflight.get(code) is task:
             self._inflight.pop(code, None)
 

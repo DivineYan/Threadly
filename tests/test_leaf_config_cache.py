@@ -1,4 +1,5 @@
 import asyncio
+import gc
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -231,6 +232,48 @@ def test_cancelled_last_waiter_does_not_leave_completed_static_load_inflight():
         assert cache._inflight == {}
 
     asyncio.run(scenario())
+
+
+def test_cancelled_last_waiter_retrieves_later_static_loader_error():
+    async def scenario():
+        static_started = asyncio.Event()
+        release_static = asyncio.Event()
+        updated_at = datetime(2026, 8, 16, tzinfo=timezone.utc)
+
+        async def load_control(code):
+            return True, updated_at
+
+        async def load_static(code):
+            static_started.set()
+            await release_static.wait()
+            raise OSError("database unavailable")
+
+        cache = LeafConfigCache(
+            static_loader=load_static,
+            control_loader=load_control,
+        )
+        waiter = asyncio.create_task(cache.get("logistics_api"))
+        await asyncio.wait_for(static_started.wait(), timeout=1)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        release_static.set()
+        await asyncio.sleep(0)
+        assert cache._inflight == {}
+
+    reports = []
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    loop.set_exception_handler(lambda _loop, context: reports.append(context))
+    try:
+        loop.run_until_complete(scenario())
+        gc.collect()
+        loop.run_until_complete(asyncio.sleep(0))
+        assert reports == []
+    finally:
+        loop.close()
+        asyncio.set_event_loop(None)
 
 
 def test_leaf_disable_is_observed_before_cached_static_config_expires():
