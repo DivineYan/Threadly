@@ -177,7 +177,7 @@ async def create_job_with_input(
     if idempotency_key is None:
         async with database.aio_atomic():
             job = await Job.aio_create(**job_fields)
-            if input_payload:
+            if input_payload is not None:
                 input_ref = await put_artefact(
                     job_id=job.id,
                     node_instance_id="",
@@ -232,7 +232,7 @@ async def create_job_with_input(
             if existing is None:
                 raise RuntimeError("idempotency conflict did not return an existing Job")
             return existing, True
-        if input_payload:
+        if input_payload is not None:
             input_ref = await put_artefact(
                 job_id=job.id,
                 node_instance_id="",

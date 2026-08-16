@@ -11,7 +11,8 @@ from src.database.models import Artefact, Job
 from src.engine import dao
 
 
-def test_concurrent_idempotent_creates_return_one_job_and_one_input_artefact():
+@pytest.mark.parametrize("input_payload", [{"value": 1}, {}], ids=["populated", "empty"])
+def test_concurrent_idempotent_creates_return_one_job_and_one_input_artefact(input_payload):
     if not Path(os.getenv("ENV_FILE", ".env")).exists():
         pytest.skip("integration test requires ENV_FILE")
     create = getattr(dao, "create_job_with_input", None)
@@ -37,8 +38,8 @@ def test_concurrent_idempotent_creates_return_one_job_and_one_input_artefact():
 
         try:
             first, second = await asyncio.gather(
-                create(job_fields=fields("a"), input_payload={"value": 1}),
-                create(job_fields=fields("b"), input_payload={"value": 1}),
+                create(job_fields=fields("a"), input_payload=input_payload),
+                create(job_fields=fields("b"), input_payload=input_payload),
             )
             jobs = await Job.select().where(Job.idempotency_key == key).aio_execute()
             artefacts = await Artefact.select().where(
