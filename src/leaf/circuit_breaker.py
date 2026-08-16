@@ -55,14 +55,16 @@ class CircuitBreaker:
             return False
         return False  # open
 
-    def record_success(self) -> None:
+    def record_success(self) -> bool:
+        before = (self._state, self._failure_count, self._opened_at)
         if self._state == "half_open":
             log.info("叶子 {} half_open 试探成功, 恢复 closed", self.leaf_code)
         self._state = "closed"
         self._failure_count = 0
         self._opened_at = None
+        return before != (self._state, self._failure_count, self._opened_at)
 
-    def record_failure(self) -> None:
+    def record_failure(self) -> bool:
         self._failure_count += 1
         if self._state == "half_open":
             # 试探失败, 重新熔断
@@ -71,6 +73,7 @@ class CircuitBreaker:
         elif self._state == "closed" and self._failure_count >= self.threshold:
             self._trip_open()
             log.warning("叶子 {} 失败累计 {} 达阈值, 熔断 open", self.leaf_code, self._failure_count)
+        return True
 
     def _trip_open(self) -> None:
         self._state = "open"

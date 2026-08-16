@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Optional, Sequence
 
 from src.database.models import LeafRegistration
@@ -23,6 +24,7 @@ async def create_leaf(**fields) -> LeafRegistration:
 
 
 async def update_leaf(code: str, data: dict) -> int:
+    data = {**data, "updated_at": datetime.now(timezone.utc).replace(tzinfo=None)}
     return await LeafRegistration.update(**data).where(LeafRegistration.code == code).aio_execute()
 
 

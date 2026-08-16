@@ -21,6 +21,7 @@ from loguru import logger as log
 from src.config import get_settings
 from src.database.models import LeafRegistration
 from src.leaf.circuit_breaker import CircuitBreaker
+from src.leaf.config_cache import LeafStaticConfig, leaf_config_cache
 
 
 class LeafCallError(Exception):
@@ -61,11 +62,9 @@ class LeafClient:
         method: str = "POST",
     ) -> dict[str, Any]:
         """调叶子. 返回 JSON. 失败抛 LeafCallError(熔断/超时/非2xx/禁用)."""
-        reg = await LeafRegistration.aio_get_or_none(LeafRegistration.code == leaf_code)
+        reg = await leaf_config_cache.get(leaf_code)
         if reg is None:
             raise LeafCallError(f"叶子 {leaf_code} 未注册")
-        if not reg.enabled:
-            raise LeafCallError(f"叶子 {leaf_code} 已禁用")
 
         breaker = _breakers.get(leaf_code)
         if not breaker.allow():
@@ -75,8 +74,8 @@ class LeafClient:
         # 但已配真实 base_url(非 localhost 黑洞)的叶子不拦 → 让真 adapter(如 review 源)走真.
         is_blackhole = (reg.base_url or "").startswith("http://localhost:9")
         if os.getenv("LEAF_MOCK", "").lower() in ("1", "true", "yes") and is_blackhole:
-            breaker.record_success()
-            await _persist_breaker(leaf_code, breaker)
+            if breaker.record_success():
+                await _persist_breaker(leaf_code, breaker)
             return _mock_response(leaf_code, action, payload, idempotency_key)
 
         url = f"{reg.base_url.rstrip('/')}/{action.lstrip('/')}"
@@ -91,8 +90,8 @@ class LeafClient:
                     method, url, json=payload, headers=headers, timeout=timeout,
                 )
                 if resp.is_success:
-                    breaker.record_success()
-                    await _persist_breaker(leaf_code, breaker)
+                    if breaker.record_success():
+                        await _persist_breaker(leaf_code, breaker)
                     return resp.json() if resp.content else {}
                 last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
                 # 5xx 才算熔断计数; 4xx(限流/参数错) 重试意义不同但仍计失败
@@ -171,7 +170,7 @@ def _mock_response(
     return {"ok": True, "mock": True}
 
 
-def _build_headers(reg: LeafRegistration, idem_key: Optional[str]) -> dict[str, str]:
+def _build_headers(reg: LeafStaticConfig, idem_key: Optional[str]) -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
     auth = reg.auth_config or {}
     # 密钥走环境变量: auth_config 存 {api_key_env: "XXX"}
