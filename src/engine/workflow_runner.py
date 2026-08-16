@@ -143,13 +143,9 @@ class WorkflowRunner:
         """执行单个 NodeInstance."""
         self._ownership_check()
         if self.worker_id is not None:
-            async with dao.owned_job_transaction(self.job.id, self.worker_id) as owned:
-                if not owned:
-                    raise JobLeaseLost(f"job {self.job.id} lease ownership lost")
-                claimed = await dao.claim_node_instance(ni.id)
-                if claimed == 0:
-                    return
-                await dao.update_job_checkpoint(self.job.id, ni.id)
+            claimed = await dao.claim_owned_node(self.job.id, self.worker_id, ni.id)
+            if not claimed:
+                raise JobLeaseLost(f"job {self.job.id} lease ownership lost")
         else:
             claimed = await dao.claim_node_instance(ni.id)
             if claimed == 0:

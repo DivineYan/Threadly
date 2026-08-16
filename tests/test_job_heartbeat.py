@@ -101,3 +101,27 @@ def test_workflow_runner_does_not_write_terminal_state_after_ownership_loss(monk
         assert terminal_writes == []
 
     asyncio.run(scenario())
+
+
+def test_worker_runner_stops_before_node_execution_when_atomic_claim_loses_lease(monkeypatch):
+    lease_module = load_lease_module()
+
+    async def scenario():
+        async def reject_claim(job_id, worker_id, node_instance_id):
+            assert (job_id, worker_id, node_instance_id) == ("job-1", "worker-old", "node-1")
+            return False
+
+        def fail_legacy_claim(node_instance_id):
+            raise AssertionError("worker runner must use the fenced atomic claim")
+
+        monkeypatch.setattr(runner_module.dao, "claim_owned_node", reject_claim)
+        monkeypatch.setattr(runner_module.dao, "claim_node_instance", fail_legacy_claim)
+        job = SimpleNamespace(id="job-1", run_id="run-1", extra=None)
+        template = SimpleNamespace(nodes=[], edges=[])
+        node = SimpleNamespace(id="node-1")
+        runner = runner_module.WorkflowRunner(job, template, worker_id="worker-old")
+
+        with pytest.raises(lease_module.JobLeaseLost):
+            await runner._run_one(node)
+
+    asyncio.run(scenario())

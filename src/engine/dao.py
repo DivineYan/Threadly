@@ -367,6 +367,36 @@ async def claim_node_instance(ni_id: str) -> int:
     return await q.aio_execute()
 
 
+async def claim_owned_node(job_id: str, worker_id: str, node_instance_id: str) -> bool:
+    """Atomically claim a pending node and checkpoint it for the current lease owner."""
+    async def fetch_claimed(database, cursor):  # noqa: ARG001
+        return await cursor.fetchone() is not None
+
+    return await get_ops_database().aio_execute_sql(
+        """
+        WITH owned AS MATERIALIZED (
+            SELECT id FROM job
+            WHERE id = %s AND status = 'running' AND worker_id = %s
+              AND lease_until >= NOW()
+            FOR UPDATE
+        ), claimed AS (
+            UPDATE node_instance AS n
+            SET status = 'running', started_at = NOW(), updated_at = NOW()
+            WHERE n.id = %s AND n.job_id IN (SELECT id FROM owned)
+              AND n.status = 'pending'
+            RETURNING n.id, n.job_id
+        )
+        UPDATE job AS j
+        SET current_node_instance_id = c.id, updated_at = NOW()
+        FROM claimed AS c
+        WHERE j.id = c.job_id
+        RETURNING j.id
+        """,
+        (job_id, worker_id, node_instance_id),
+        fetch_results=fetch_claimed,
+    )
+
+
 async def finish_node_instance(
     ni_id: str,
     status: str,
@@ -511,7 +541,7 @@ async def write_span(
 __all__ = [
     "RecoveryResult", "owned_job_transaction", "claim_queued_jobs", "renew_job_lease", "recover_expired_jobs", "create_job_with_input", "fetch_queued_jobs", "claim_job", "finish_job", "finish_owned_job", "get_job", "get_job_by_run",
     "find_job_by_idempotency_key", "get_active_template",
-    "create_node_instance", "fetch_runnable_nodes", "claim_node_instance",
+    "create_node_instance", "fetch_runnable_nodes", "claim_node_instance", "claim_owned_node",
     "finish_node_instance", "get_node_instance", "get_nodes_for_job",
     "reset_running_nodes", "update_job_checkpoint", "set_job_blocked",
     "put_artefact", "get_artefact", "resolve_artefacts",
