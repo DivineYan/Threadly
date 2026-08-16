@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import time
 from dataclasses import dataclass
@@ -60,6 +61,7 @@ class LeafConfigCache:
         self.static_loader = static_loader
         self.control_loader = control_loader
         self._entries: dict[str, tuple[float, LeafStaticConfig]] = {}
+        self._inflight: dict[str, asyncio.Task[LeafStaticConfig | None]] = {}
 
     async def get(self, code: str) -> LeafStaticConfig | None:
         try:
@@ -84,19 +86,45 @@ class LeafConfigCache:
                 return _copy_config(config)
 
         try:
-            registration = await self.static_loader(code)
+            config = await self._load_static_config(code)
         except Exception as exc:
             if cached is not None and now < cached[0]:
                 return _copy_config(cached[1])
             from src.leaf.client import LeafCallError
 
             raise LeafCallError(f"叶子 {code} 静态配置读取失败") from exc
-        if registration is None:
+        if config is None:
             return None
 
-        config = _to_static_config(registration)
-        self._entries[code] = (now + self.ttl_seconds, config)
+        self._entries[code] = (self.clock() + self.ttl_seconds, config)
         return _copy_config(config)
+
+    async def _load_static_config(self, code: str) -> LeafStaticConfig | None:
+        task = self._inflight.get(code)
+        if task is None:
+            task = asyncio.create_task(self._fetch_static_config(code))
+            self._inflight[code] = task
+            task.add_done_callback(lambda done: self._discard_inflight(code, done))
+        return await asyncio.shield(task)
+
+    def _discard_inflight(
+        self,
+        code: str,
+        task: asyncio.Task[LeafStaticConfig | None],
+    ) -> None:
+        if self._inflight.get(code) is task:
+            self._inflight.pop(code, None)
+
+    async def _fetch_static_config(self, code: str) -> LeafStaticConfig | None:
+        try:
+            registration = await self.static_loader(code)
+            if registration is None:
+                return None
+            return _to_static_config(registration)
+        finally:
+            task = asyncio.current_task()
+            if task is not None and self._inflight.get(code) is task:
+                self._inflight.pop(code, None)
 
 
 def _to_static_config(registration: Any) -> LeafStaticConfig:
