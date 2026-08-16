@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 
 from src.config import get_settings
-from src.database import close_database, init_database
+from src.database import close_database, get_ops_database, init_database
 from src.database.models import Artefact, Job
 from src.engine import dao
 
@@ -55,6 +55,51 @@ def test_concurrent_idempotent_creates_return_one_job_and_one_input_artefact(inp
             if job_ids:
                 await Artefact.delete().where(Artefact.job_id.in_(job_ids)).aio_execute()
                 await Job.delete().where(Job.id.in_(job_ids)).aio_execute()
+            await close_database()
+
+    loop = asyncio.SelectorEventLoop()
+    try:
+        loop.run_until_complete(scenario())
+    finally:
+        loop.close()
+
+
+def test_idempotent_job_creation_stores_absent_extra_as_sql_null():
+    """Writing JSON null instead of SQL NULL changes the Job metadata contract."""
+    if not Path(os.getenv("ENV_FILE", ".env")).exists():
+        pytest.skip("integration test requires ENV_FILE")
+
+    async def scenario():
+        init_database(get_settings())
+        token = uuid4().hex
+        job_id = f"job-extra-null-{token}"
+        try:
+            await dao.create_job_with_input(
+                job_fields={
+                    "id": job_id,
+                    "run_id": f"run-{job_id}",
+                    "business": "test",
+                    "template_code": "test",
+                    "template_version": 1,
+                    "status": "queued",
+                    "priority": 10,
+                    "trigger_source": "webhook",
+                    "idempotency_key": f"extra-null-{token}",
+                    "extra": None,
+                },
+                input_payload=None,
+            )
+
+            async def fetch_sql_null(database, cursor):  # noqa: ARG001
+                return (await cursor.fetchone())[0]
+
+            assert await get_ops_database().aio_execute_sql(
+                "SELECT extra IS NULL FROM job WHERE id = %s",
+                (job_id,),
+                fetch_results=fetch_sql_null,
+            ) is True
+        finally:
+            await Job.delete().where(Job.id == job_id).aio_execute()
             await close_database()
 
     loop = asyncio.SelectorEventLoop()

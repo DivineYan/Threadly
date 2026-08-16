@@ -15,6 +15,7 @@ run_job(job) 把一个 Job 从头跑到尾(或跑到 blocked/failed/cancelled).
 from __future__ import annotations
 
 import asyncio
+import copy
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
@@ -51,6 +52,7 @@ class WorkflowRunner:
         self._runtime_nodes: dict[str, list[Any]] = {}
         self._runnable_queue: list[Any] = []
         self._creating_node_attempts: set[tuple[str, int]] = set()
+        self._artefact_cache: dict[str, dict[str, Any]] = {}
         self._terminal_status: Optional[str] = None
 
     async def run(self) -> None:
@@ -64,12 +66,20 @@ class WorkflowRunner:
             await self._load_runtime_state()
             await self._seed_start_nodes()
         else:
-            async with dao.owned_job_transaction(self.job.id, self.worker_id) as owned:
-                if not owned:
+            committed_nodes: list[Any] = []
+            seeded_nodes: list[Any] = []
+            async with dao.owned_runtime_preparation(self.job.id, self.worker_id) as prepared:
+                if prepared is None:
                     return
-                recovered = await dao.reset_running_nodes(self.job.id)
-                await self._load_runtime_state()
-                await self._seed_start_nodes()
+                recovered = prepared.recovered
+                committed_nodes = list(prepared.nodes)
+                seeded_nodes = await self._seed_start_nodes(
+                    existing_node_ids={node.node_id for node in committed_nodes},
+                    record=False,
+                )
+            self._replace_runtime_state(committed_nodes)
+            for node in seeded_nodes:
+                self._record_created_node(node)
         # 根 span
         self.root_span_id = await self.span_rec.open(
             name=f"job:{self.job.id}", kind="node",
@@ -102,9 +112,14 @@ class WorkflowRunner:
 
     # ---- 1. 初始化起始节点 ----
 
-    async def _seed_start_nodes(self) -> list[Any]:
+    async def _seed_start_nodes(
+        self,
+        *,
+        existing_node_ids: Optional[set[str]] = None,
+        record: bool = True,
+    ) -> list[Any]:
         """为无入边的节点建 pending NodeInstance(若尚未存在)."""
-        existing_node_ids = set(self._runtime_nodes)
+        existing_node_ids = existing_node_ids if existing_node_ids is not None else set(self._runtime_nodes)
         # 入度=0 的节点 = 不是任何 edge 的 to
         has_incoming = {e["to"] for e in self.edges_def}
         start_nodes = [n for n in self.nodes_def if n["node_id"] not in has_incoming]
@@ -120,14 +135,19 @@ class WorkflowRunner:
                 status="pending",
             )
             created.append(node)
-            self._record_created_node(node)
+            if record:
+                self._record_created_node(node)
         return created
 
     async def _load_runtime_state(self) -> None:
         """Rebuild this owner's scheduling projection from committed NodeInstances."""
+        nodes = await dao.get_nodes_for_job(self.job.id)
+        self._replace_runtime_state(nodes)
+
+    def _replace_runtime_state(self, nodes: list[Any] | tuple[Any, ...]) -> None:
+        """Install a committed database snapshot as the local scheduling projection."""
         self._runtime_nodes = {}
         self._runnable_queue = []
-        nodes = await dao.get_nodes_for_job(self.job.id)
         for node in sorted(nodes, key=lambda item: (item.created_at, item.attempt or 0)):
             self._runtime_nodes.setdefault(node.node_id, []).append(node)
             if node.status == "pending":
@@ -163,6 +183,25 @@ class WorkflowRunner:
 
     def _node_attempt_exists(self, node_id: str, attempt: int) -> bool:
         return any(node.attempt == attempt for node in self._runtime_nodes.get(node_id, []))
+
+    async def _resolve_input_artefacts(self, refs: list[str]) -> list[dict[str, Any]]:
+        """Reuse only committed refs from this runner; misses remain database-authoritative."""
+        missing = list(dict.fromkeys(ref for ref in refs if ref not in self._artefact_cache))
+        if missing:
+            for artefact in await dao.resolve_artefacts(missing):
+                self._artefact_cache[artefact["ref"]] = copy.deepcopy(artefact)
+        return [copy.deepcopy(self._artefact_cache[ref]) for ref in refs if ref in self._artefact_cache]
+
+    def _cache_committed_output(self, result: NodeResult, out_ref: Optional[str]) -> None:
+        """Cache only an output that the preceding database write committed."""
+        if out_ref is None or not result.out_artefact_kind:
+            return
+        self._artefact_cache[out_ref] = {
+            "ref": out_ref,
+            "kind": result.out_artefact_kind,
+            "payload": copy.deepcopy(result.out_artefact_payload),
+            "url": result.out_artefact_url,
+        }
 
     # ---- 2. 主循环: 扫 pending 节点跑 ----
 
@@ -203,7 +242,7 @@ class WorkflowRunner:
 
         # 组装 ctx
         in_refs = ni.in_artefact_refs or []
-        in_artefacts = await dao.resolve_artefacts(list(in_refs))
+        in_artefacts = await self._resolve_input_artefacts(list(in_refs))
         checkpoint = ni.checkpoint_data or {}
         # M2: 从 Job.extra 取灰度路由绑定的 prompt_variant(中间件写入)
         job_extra = self.job.extra or {}
@@ -327,6 +366,7 @@ class WorkflowRunner:
         if completion is None:
             raise JobLeaseLost(f"job {self.job.id} lease ownership lost")
         self._record_finished_node(ni, "succeeded", completion.out_artefact_ref)
+        self._cache_committed_output(result, completion.out_artefact_ref)
         self._record_completion_children(completion)
 
     async def _apply_result(self, ni, nd: dict, result: NodeResult) -> None:
@@ -346,6 +386,7 @@ class WorkflowRunner:
                 duration_ms=None,
             )
             self._record_finished_node(ni, "succeeded", out_ref)
+            self._cache_committed_output(result, out_ref)
             await self._schedule_downstream(ni, nd)
 
         elif result.status == "blocked":

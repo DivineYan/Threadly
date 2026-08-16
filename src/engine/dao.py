@@ -36,6 +36,14 @@ class FencedNodeCompletion:
     created_nodes: tuple[dict[str, Any], ...] = ()
 
 
+@dataclass(frozen=True)
+class RuntimePreparation:
+    """Committed node snapshot prepared under an owned Job lease."""
+
+    recovered: int
+    nodes: tuple[NodeInstance, ...]
+
+
 @asynccontextmanager
 async def owned_job_transaction(job_id: str, worker_id: str) -> AsyncIterator[bool]:
     """Fence orchestration writes by locking a currently owned Job row."""
@@ -55,6 +63,58 @@ async def owned_job_transaction(job_id: str, worker_id: str) -> AsyncIterator[bo
             fetch_results=fetch_owned,
         )
         yield owned
+
+
+@asynccontextmanager
+async def owned_runtime_preparation(
+    job_id: str, worker_id: str
+) -> AsyncIterator[Optional[RuntimePreparation]]:
+    """Fence, reset stale running nodes, and load the committed runtime snapshot once."""
+    async def fetch_preparation(database, cursor):  # noqa: ARG001
+        rows = await cursor.fetchall()
+        if not rows:
+            return None
+        columns = [column.name for column in cursor.description]
+        recovered = int(rows[0][0])
+        nodes = []
+        for row in rows:
+            values = dict(zip(columns, row))
+            values.pop("recovered")
+            if values["id"] is not None:
+                nodes.append(NodeInstance(**values))
+        return RuntimePreparation(recovered=recovered, nodes=tuple(nodes))
+
+    database = get_ops_database()
+    async with database.aio_atomic():
+        prepared = await database.aio_execute_sql(
+            """
+            WITH owned_lock AS MATERIALIZED (
+                SELECT id, lease_until FROM job
+                WHERE id = %s AND status = 'running' AND worker_id = %s
+                FOR UPDATE
+            ), owned AS MATERIALIZED (
+                SELECT id FROM owned_lock WHERE lease_until >= clock_timestamp()
+            ), reset AS (
+                UPDATE node_instance AS n
+                SET status = 'pending', updated_at = NOW()
+                WHERE n.job_id IN (SELECT id FROM owned) AND n.status = 'running'
+                RETURNING n.*
+            ), unchanged AS (
+                SELECT n.* FROM node_instance AS n
+                WHERE n.job_id IN (SELECT id FROM owned) AND n.status <> 'running'
+            ), all_nodes AS (
+                SELECT * FROM reset
+                UNION ALL
+                SELECT * FROM unchanged
+            )
+            SELECT (SELECT COUNT(*) FROM reset)::integer AS recovered, all_nodes.*
+            FROM owned
+            LEFT JOIN all_nodes ON TRUE
+            """,
+            (job_id, worker_id),
+            fetch_results=fetch_preparation,
+        )
+        yield prepared
 
 async def claim_queued_jobs(
     worker_id: str,
@@ -245,7 +305,7 @@ async def create_job_with_input(
                 job_fields["trigger_source"],
                 job_fields.get("trigger_ref"),
                 idempotency_key,
-                Json(job_fields.get("extra")),
+                Json(job_fields["extra"]) if job_fields.get("extra") is not None else None,
                 input_ref,
                 now,
                 now,
@@ -453,6 +513,55 @@ async def complete_owned_node(
     duration_ms: Optional[int] = None,
     downstream: Sequence[dict[str, Any]] = (),
 ) -> Optional[FencedNodeCompletion]:
+    """Lock a valid lease, then complete against a fresh Read Committed snapshot."""
+    async def fetch_owned(database, cursor):  # noqa: ARG001
+        return await cursor.fetchone() is not None
+
+    database = get_ops_database()
+    async with database.aio_atomic():
+        owned = await database.aio_execute_sql(
+            """
+            WITH locked AS MATERIALIZED (
+                SELECT id, lease_until FROM job
+                WHERE id = %s AND status = 'running' AND worker_id = %s
+                FOR UPDATE
+            )
+            SELECT id FROM locked WHERE lease_until >= clock_timestamp()
+            """,
+            (job_id, worker_id),
+            fetch_results=fetch_owned,
+        )
+        if not owned:
+            return None
+        return await _complete_owned_node_after_lock(
+            job_id,
+            worker_id,
+            node_instance_id,
+            status=status,
+            out_artefact_kind=out_artefact_kind,
+            out_artefact_payload=out_artefact_payload,
+            out_artefact_url=out_artefact_url,
+            checkpoint_data=checkpoint_data,
+            error=error,
+            duration_ms=duration_ms,
+            downstream=downstream,
+        )
+
+
+async def _complete_owned_node_after_lock(
+    job_id: str,
+    worker_id: str,
+    node_instance_id: str,
+    *,
+    status: str,
+    out_artefact_kind: Optional[str] = None,
+    out_artefact_payload: Optional[dict[str, Any]] = None,
+    out_artefact_url: Optional[str] = None,
+    checkpoint_data: Optional[dict[str, Any]] = None,
+    error: Optional[str] = None,
+    duration_ms: Optional[int] = None,
+    downstream: Sequence[dict[str, Any]] = (),
+) -> Optional[FencedNodeCompletion]:
     """Atomically fence, persist a node result, and create now-runnable children.
 
     The Job row lock is the serialization point for concurrent parent completions.
@@ -469,7 +578,8 @@ async def complete_owned_node(
         }
         for item in downstream
     ]
-    out_ref = generate_id("art_") if out_artefact_kind else None
+    has_output = bool(out_artefact_kind)
+    out_ref = generate_id("art_") if has_output else None
 
     async def fetch_completion(database, cursor):  # noqa: ARG001
         row = await cursor.fetchone()
@@ -486,10 +596,9 @@ async def complete_owned_node(
         WITH owned AS MATERIALIZED (
             SELECT id FROM job
             WHERE id = %s AND status = 'running' AND worker_id = %s
-              AND lease_until >= NOW()
-            FOR UPDATE
+              AND lease_until >= clock_timestamp()
         ), target_node AS MATERIALIZED (
-            SELECT n.job_id, n.node_id
+            SELECT n.id, n.job_id, n.node_id, n.attempt
             FROM node_instance AS n
             JOIN owned AS o ON o.id = n.job_id
             WHERE n.id = %s AND n.status = 'running'
@@ -542,18 +651,21 @@ async def complete_owned_node(
             CROSS JOIN LATERAL (
                 SELECT
                     bool_and(
-                        CASE WHEN parent.node_id = (SELECT node_id FROM target_node)
+                        CASE WHEN latest.id = (SELECT id FROM target_node)
+                                   AND latest.attempt = (SELECT attempt FROM target_node)
                              THEN %s = 'succeeded'
                              ELSE latest.status = 'succeeded'
                         END
                     ) AS all_succeeded,
                     jsonb_agg(
-                        CASE WHEN parent.node_id = (SELECT node_id FROM target_node)
+                        CASE WHEN latest.id = (SELECT id FROM target_node)
+                                   AND latest.attempt = (SELECT attempt FROM target_node)
                              THEN (SELECT ref FROM artefact)
                              ELSE latest.out_artefact_ref
                         END ORDER BY parent.ord
                     ) FILTER (
-                        WHERE CASE WHEN parent.node_id = (SELECT node_id FROM target_node)
+                        WHERE CASE WHEN latest.id = (SELECT id FROM target_node)
+                                       AND latest.attempt = (SELECT attempt FROM target_node)
                                    THEN (SELECT ref FROM artefact)
                                    ELSE latest.out_artefact_ref
                               END IS NOT NULL
@@ -561,7 +673,7 @@ async def complete_owned_node(
                 FROM jsonb_array_elements_text(requested.parent_node_ids)
                      WITH ORDINALITY AS parent(node_id, ord)
                 LEFT JOIN LATERAL (
-                    SELECT prior.status, prior.out_artefact_ref
+                    SELECT prior.id, prior.attempt, prior.status, prior.out_artefact_ref
                     FROM node_instance AS prior
                     WHERE prior.job_id = checkpoint.id AND prior.node_id = parent.node_id
                     ORDER BY prior.attempt DESC, prior.created_at DESC
@@ -601,16 +713,16 @@ async def complete_owned_node(
             Json(out_artefact_payload) if out_artefact_payload is not None else None,
             out_artefact_url,
             "application/json",
-            out_artefact_kind is not None,
+            has_output,
             status,
             Json(checkpoint_data) if checkpoint_data is not None else None,
             error,
             duration_ms,
             node_instance_id,
             Json(prepared_downstream),
-            # Current node uses the result CTE because data-modifying CTE writes
-            # are not visible through the statement snapshot's base-table reads.
-            # Other parents use their latest committed retry attempt.
+            # The caller has already locked the Job in this transaction. This
+            # second statement gets a fresh Read Committed snapshot, so parents
+            # completed while the caller waited for that lock are visible.
             status,
         ),
         fetch_results=fetch_completion,
@@ -736,7 +848,7 @@ async def write_span(
 
 
 __all__ = [
-    "RecoveryResult", "FencedNodeCompletion", "owned_job_transaction", "claim_queued_jobs", "renew_job_lease", "recover_expired_jobs", "create_job_with_input", "fetch_queued_jobs", "claim_job", "finish_job", "finish_owned_job", "get_job", "get_job_by_run",
+    "RecoveryResult", "FencedNodeCompletion", "RuntimePreparation", "owned_job_transaction", "owned_runtime_preparation", "claim_queued_jobs", "renew_job_lease", "recover_expired_jobs", "create_job_with_input", "fetch_queued_jobs", "claim_job", "finish_job", "finish_owned_job", "get_job", "get_job_by_run",
     "find_job_by_idempotency_key", "get_active_template",
     "create_node_instance", "fetch_runnable_nodes", "claim_node_instance", "claim_owned_node",
     "finish_node_instance", "complete_owned_node", "get_node_instance", "get_nodes_for_job",
