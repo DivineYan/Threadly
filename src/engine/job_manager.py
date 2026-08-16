@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from typing import Optional
 from uuid import uuid4
 
@@ -16,6 +17,7 @@ from loguru import logger as log
 from src.config import EngineSettings
 from src.engine import dao
 from src.engine.slot_pool import SlotPool, SinglePool
+from src.engine.template_cache import TemplateCache, TemplateSnapshot
 from src.engine.workflow_runner import WorkflowRunner
 from src.engine.job_lease import JobLeaseGuard, JobLeaseLost
 
@@ -26,6 +28,7 @@ class JobManager:
     def __init__(self, engine_settings: EngineSettings) -> None:
         self.settings = engine_settings
         self.slot_pool: SlotPool = SinglePool(engine_settings.slot_pool_size)
+        self.template_cache = TemplateCache(loader=dao.get_active_template)
         self.worker_id = f"worker-{uuid4().hex}"
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
@@ -109,10 +112,16 @@ class JobManager:
         runner_task: Optional[asyncio.Task] = None
         lease_lost_task: Optional[asyncio.Task] = None
         try:
-            template = await dao.get_active_template(job.template_code)
+            template = await self._resolve_template(job)
             if template is None:
                 await dao.finish_owned_job(
-                    job.id, self.worker_id, "failed", error=f"模板 {job.template_code} 不存在"
+                    job.id,
+                    self.worker_id,
+                    "failed",
+                    error=(
+                        f"模板 {job.template_code} 版本 "
+                        f"{getattr(job, 'template_version', None)} 不存在"
+                    ),
                 )
                 return
             runner = WorkflowRunner(
@@ -149,6 +158,24 @@ class JobManager:
                 await asyncio.gather(*child_tasks, return_exceptions=True)
             await lease_guard.stop()
             self.slot_pool.release()
+
+    async def _resolve_template(self, job) -> Optional[TemplateSnapshot]:
+        """Resolve a Job's immutable snapshot or a matching legacy template."""
+        extra = getattr(job, "extra", None) or {}
+        snapshot = extra.get("workflow_snapshot")
+        if snapshot is not None:
+            return TemplateSnapshot(
+                code=snapshot["code"],
+                version=snapshot["version"],
+                business=snapshot["business"],
+                nodes=copy.deepcopy(snapshot["nodes"]),
+                edges=copy.deepcopy(snapshot["edges"]),
+            )
+
+        version = getattr(job, "template_version", None)
+        if version is None:
+            return await dao.get_active_template(job.template_code)
+        return await self.template_cache.get_legacy(job.template_code, version)
 
 
 __all__ = ["JobManager"]

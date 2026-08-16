@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 
 from src.engine import dao
+from src.engine.template_cache import TemplateCache, TemplateSnapshot
 from src.utils import generate_id, generate_trace_id
 
 
@@ -40,6 +41,7 @@ class PipelineContext:
     business: str = ""
     template_code: str = ""
     template_version: Optional[int] = None
+    workflow_snapshot: Optional[TemplateSnapshot] = None
     input_payload: dict[str, Any] = field(default_factory=dict)
     priority: int = 100
     job_id: str = ""  # 入队前生成, 供 prompt 路由分桶用
@@ -52,6 +54,9 @@ class PipelineContext:
 
 
 Middleware = Callable[[PipelineContext, Callable[[], Awaitable[None]]], Awaitable[None]]
+
+
+template_cache = TemplateCache()
 
 
 class Pipeline:
@@ -101,11 +106,12 @@ async def mw_input_guard(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]
 
 async def mw_template_resolve(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]]) -> None:
     """加载模板 + 绑定版本快照 + 提取 prompt_code(M2 灰度用)."""
-    tpl = await dao.get_active_template(ctx.template_code)
+    tpl = await template_cache.get_active(ctx.template_code)
     if tpl is None:
         raise AbortPipeline(f"模板 {ctx.template_code} 不存在", code="template_not_found", status=404)
     ctx.template_version = tpl.version
     ctx.business = tpl.business
+    ctx.workflow_snapshot = tpl
     # 从模板节点配置提取 prompt_code(任意节点 leaf_config.prompt_code 声明)
     for node in tpl.nodes or []:
         pc = (node.get("leaf_config") or {}).get("prompt_code")
@@ -147,9 +153,11 @@ async def mw_enqueue_job(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]
         return  # 幂等短路过的, 不重复建
     job_id = ctx.job_id or generate_id("job_")
     run_id = generate_trace_id()
-    extra: Optional[dict[str, Any]] = None
+    extra: dict[str, Any] = {}
+    if ctx.workflow_snapshot is not None:
+        extra["workflow_snapshot"] = ctx.workflow_snapshot.to_dict()
     if ctx.prompt_variant:
-        extra = {"prompt_variant": ctx.prompt_variant}
+        extra["prompt_variant"] = ctx.prompt_variant
         if ctx.prompt_variant_shadow:
             extra["prompt_variant_shadow"] = ctx.prompt_variant_shadow
     job, idempotent_hit = await dao.create_job_with_input(
@@ -158,7 +166,7 @@ async def mw_enqueue_job(ctx: PipelineContext, nxt: Callable[[], Awaitable[None]
             "template_code": ctx.template_code, "template_version": ctx.template_version or 0,
             "status": "queued", "priority": ctx.priority,
             "trigger_source": ctx.trigger_source, "trigger_ref": ctx.trigger_ref,
-            "idempotency_key": ctx.idempotency_key, "extra": extra,
+            "idempotency_key": ctx.idempotency_key, "extra": extra or None,
         },
         input_payload=ctx.input_payload,
     )
