@@ -47,6 +47,10 @@ class WorkflowRunner:
         self.root_span_id: Optional[str] = None
         self.worker_id = worker_id
         self._ownership_check = ownership_check or (lambda: None)
+        self._runtime_nodes: dict[str, list[Any]] = {}
+        self._runnable_queue: list[Any] = []
+        self._creating_node_attempts: set[tuple[str, int]] = set()
+        self._terminal_status: Optional[str] = None
 
     async def run(self) -> None:
         """跑完整条 Job. 成功 → succeeded; 失败 → failed; gate → blocked."""
@@ -63,6 +67,7 @@ class WorkflowRunner:
                     return
                 recovered = await dao.reset_running_nodes(self.job.id)
                 await self._seed_start_nodes()
+        await self._load_runtime_state()
         # 根 span
         self.root_span_id = await self.span_rec.open(
             name=f"job:{self.job.id}", kind="node",
@@ -95,48 +100,73 @@ class WorkflowRunner:
 
     # ---- 1. 初始化起始节点 ----
 
-    async def _seed_start_nodes(self) -> None:
+    async def _seed_start_nodes(self) -> list[Any]:
         """为无入边的节点建 pending NodeInstance(若尚未存在)."""
         existing = await dao.get_nodes_for_job(self.job.id)
         existing_node_ids = {n.node_id for n in existing}
         # 入度=0 的节点 = 不是任何 edge 的 to
         has_incoming = {e["to"] for e in self.edges_def}
         start_nodes = [n for n in self.nodes_def if n["node_id"] not in has_incoming]
+        created = []
         for nd in start_nodes:
             if nd["node_id"] in existing_node_ids:
                 continue
-            await dao.create_node_instance(
+            created.append(await dao.create_node_instance(
                 job_id=self.job.id, node_id=nd["node_id"], kind=nd["kind"],
                 in_artefact_refs=[self.job.input_artefact_ref] if self.job.input_artefact_ref else [],
                 leaf_ref=nd.get("leaf_config", {}).get("leaf_ref"),
                 leaf_action=nd.get("leaf_config", {}).get("action"),
                 status="pending",
-            )
+            ))
+        return created
+
+    async def _load_runtime_state(self) -> None:
+        """Rebuild this owner's scheduling projection from committed NodeInstances."""
+        self._runtime_nodes = {}
+        self._runnable_queue = []
+        nodes = await dao.get_nodes_for_job(self.job.id)
+        for node in sorted(nodes, key=lambda item: (item.created_at, item.attempt or 0)):
+            self._runtime_nodes.setdefault(node.node_id, []).append(node)
+            if node.status == "pending":
+                self._runnable_queue.append(node)
+
+    def _runnable_nodes(self) -> list[Any]:
+        """Return the committed pending batch and leave new work for the next turn."""
+        runnable = self._runnable_queue
+        self._runnable_queue = []
+        return [node for node in runnable if node.status == "pending"]
+
+    def _record_created_node(self, node: Any) -> None:
+        """Add a NodeInstance only after its insert has committed successfully."""
+        entries = self._runtime_nodes.setdefault(node.node_id, [])
+        if any(existing.id == node.id for existing in entries):
+            return
+        entries.append(node)
+        entries.sort(key=lambda item: (item.created_at, item.attempt or 0))
+        if node.status == "pending":
+            self._runnable_queue.append(node)
+
+    def _record_finished_node(self, node: Any, status: str, out_ref: Optional[str]) -> None:
+        """Advance local state only after the corresponding node write succeeds."""
+        node.status = status
+        if out_ref is not None:
+            node.out_artefact_ref = out_ref
+
+    def _latest_node(self, node_id: str) -> Optional[Any]:
+        entries = self._runtime_nodes.get(node_id, [])
+        if not entries:
+            return None
+        return max(entries, key=lambda item: (item.attempt or 0, item.created_at))
+
+    def _node_attempt_exists(self, node_id: str, attempt: int) -> bool:
+        return any(node.attempt == attempt for node in self._runtime_nodes.get(node_id, []))
 
     # ---- 2. 主循环: 扫 pending 节点跑 ----
 
     async def _drain_loop(self) -> None:
-        """不断扫 pending 节点直到没有. 并行节点用 gather."""
-        while True:
+        """Drain committed pending work without repeatedly reloading the Job graph."""
+        while pending := self._runnable_nodes():
             self._ownership_check()
-            # 取消检查(M1 简单重查 DB status)
-            job = await dao.get_job(self.job.id)
-            if job and job.status == "cancelled":
-                raise _JobCancelled()
-
-            pending = await dao.fetch_runnable_nodes(self.job.id)
-            if not pending:
-                return  # 跑完了 / 或全部 blocked
-            # 是否全部 blocked? 那就停(等审批)
-            all_nodes = await dao.get_nodes_for_job(self.job.id)
-            if not any(n.status == "pending" for n in all_nodes):
-                # 还有 running? 等下一轮
-                if any(n.status == "running" for n in all_nodes):
-                    await asyncio.sleep(0.1)
-                    continue
-                # 全是 succeeded/failed/blocked 终止态 -> 结束
-                return
-            # 并行跑本轮 pending(各自占节点)
             await asyncio.gather(*[self._run_one(ni) for ni in pending])
 
     async def _run_one(self, ni) -> None:
@@ -151,6 +181,7 @@ class WorkflowRunner:
             if claimed == 0:
                 return
             await dao.update_job_checkpoint(self.job.id, ni.id)
+        ni.status = "running"
         nd = self._node_by_id.get(ni.node_id)
         if nd is None:
             if self.worker_id is None:
@@ -164,6 +195,7 @@ class WorkflowRunner:
                     await dao.finish_node_instance(
                         ni.id, "failed", error=f"模板无节点定义 {ni.node_id}"
                     )
+            self._record_finished_node(ni, "failed", None)
             return
 
         # 组装 ctx
@@ -218,10 +250,14 @@ class WorkflowRunner:
         self._ownership_check()
         if self.worker_id is None:
             await dao.finish_job(self.job.id, status, error=error)
+            self._terminal_status = status
+            self.job.status = status
             return
         finished = await dao.finish_owned_job(self.job.id, self.worker_id, status, error=error)
         if not finished:
             raise JobLeaseLost(f"job {self.job.id} lease ownership lost")
+        self._terminal_status = status
+        self.job.status = status
 
     # ---- 3. 落结果 + 边推进 ----
 
@@ -235,11 +271,13 @@ class WorkflowRunner:
                     kind=result.out_artefact_kind,
                     payload=result.out_artefact_payload, url=result.out_artefact_url,
                 )
+                ni.out_artefact_ref = out_ref
             await dao.finish_node_instance(
                 ni.id, "succeeded", out_artefact_ref=out_ref,
                 checkpoint_data=result.checkpoint_data or ni.checkpoint_data,
                 duration_ms=None,
             )
+            self._record_finished_node(ni, "succeeded", out_ref)
             await self._schedule_downstream(ni, nd)
 
         elif result.status == "blocked":
@@ -248,13 +286,17 @@ class WorkflowRunner:
                 ni.id, "blocked", checkpoint_data=result.checkpoint_data,
                 error=result.gate_reason,
             )
+            self._record_finished_node(ni, "blocked", None)
             await dao.set_job_blocked(self.job.id, result.gate_reason)
+            self._terminal_status = "blocked"
+            self.job.status = "blocked"
 
         elif result.status == "skipped":
             # 跳过(如影子节点无 shadow variant): 标 skipped 不算失败, 推进下游不影响 Job 终态
             await dao.finish_node_instance(
                 ni.id, "skipped", checkpoint_data=result.checkpoint_data,
             )
+            self._record_finished_node(ni, "skipped", None)
             await self._schedule_downstream(ni, nd)
 
         else:  # failed
@@ -263,6 +305,7 @@ class WorkflowRunner:
             await dao.finish_node_instance(
                 ni.id, "failed", checkpoint_data=result.checkpoint_data, error=result.error,
             )
+            self._record_finished_node(ni, "failed", None)
             if ptype == "retry" or ptype == "fallback":
                 await self._maybe_retry(ni, nd, policy)
             elif ptype == "skip":
@@ -287,24 +330,29 @@ class WorkflowRunner:
             to_id = edge["to"]
             # 收集所有指向 to 的父节点 out_artefact_ref(join 场景: 等所有父 succeeded)
             parent_edges = [e for e in self.edges_def if e["to"] == to_id and e["type"] in ("seq",)]
-            parent_node_ids = [e["from"] for e in parent_edges]
-            all_parents = await dao.get_nodes_for_job(self.job.id)
-            parent_nis = [n for n in all_parents if n.node_id in parent_node_ids]
-            # join: 等所有父都 succeeded 才建子节点
-            if not all(p.status == "succeeded" for p in parent_nis):
+            parent_nis = [self._latest_node(parent_edge["from"]) for parent_edge in parent_edges]
+            # join: every parent must have a latest committed successful attempt.
+            if not parent_nis or any(parent is None or parent.status != "succeeded" for parent in parent_nis):
                 continue
-            # 已存在则不重复建
-            if any(n.node_id == to_id for n in all_parents):
+            target_attempt = 0
+            target_key = (to_id, target_attempt)
+            # 已存在或另一个并行父节点正在创建则不重复建。
+            if self._node_attempt_exists(to_id, target_attempt) or target_key in self._creating_node_attempts:
                 continue
             in_refs = [p.out_artefact_ref for p in parent_nis if p.out_artefact_ref]
             target_nd = self._node_by_id[to_id]
-            await dao.create_node_instance(
-                job_id=self.job.id, node_id=to_id, kind=target_nd["kind"],
-                in_artefact_refs=in_refs,
-                leaf_ref=target_nd.get("leaf_config", {}).get("leaf_ref"),
-                leaf_action=target_nd.get("leaf_config", {}).get("action"),
-                status="pending",
-            )
+            self._creating_node_attempts.add(target_key)
+            try:
+                created = await dao.create_node_instance(
+                    job_id=self.job.id, node_id=to_id, kind=target_nd["kind"],
+                    in_artefact_refs=in_refs,
+                    leaf_ref=target_nd.get("leaf_config", {}).get("leaf_ref"),
+                    leaf_action=target_nd.get("leaf_config", {}).get("action"),
+                    status="pending",
+                )
+            finally:
+                self._creating_node_attempts.discard(target_key)
+            self._record_created_node(created)
 
     async def _maybe_retry(self, ni, nd: dict, policy: dict) -> None:
         """循环重试(④A): 新建 NodeInstance, attempt++/iteration++.
@@ -319,7 +367,7 @@ class WorkflowRunner:
         leaf_action = ni.leaf_action
         if policy.get("type") == "fallback" and policy.get("to"):
             leaf_ref = policy["to"]
-        await dao.create_node_instance(
+        created = await dao.create_node_instance(
             job_id=self.job.id, node_id=ni.node_id, kind=nd["kind"],
             attempt=next_attempt, iteration=next_attempt,
             parent_node_instance_id=ni.id,
@@ -327,17 +375,17 @@ class WorkflowRunner:
             leaf_ref=leaf_ref, leaf_action=leaf_action,
             status="pending",
         )
+        self._record_created_node(created)
 
     # ---- 4. 终态判定 ----
 
     async def _finalize(self) -> None:
-        all_nodes = await dao.get_nodes_for_job(self.job.id)
-        job = await dao.get_job(self.job.id)
-        if job and job.status in ("failed", "cancelled"):
-            return  # 已被标终态
-        if any(n.status == "blocked" for n in all_nodes):
+        if self._terminal_status in ("failed", "cancelled", "blocked"):
+            return
+        latest_nodes = [self._latest_node(node_id) for node_id in self._runtime_nodes]
+        if any(node is not None and node.status == "blocked" for node in latest_nodes):
             return  # 等审批, 不标 succeeded
-        if any(n.status == "failed" for n in all_nodes):
+        if any(node is not None and node.status == "failed" for node in latest_nodes):
             await self._finish_job("failed", error="节点失败")
             return
         # 没有失败/blocked, 且所有该跑的都跑完 → succeeded
