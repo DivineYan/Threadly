@@ -306,7 +306,12 @@ def test_owned_completion_caches_only_a_committed_output(monkeypatch):
         assert runner._artefact_cache == {}
 
         async def committed_completion(*args, **kwargs):
-            return dao.FencedNodeCompletion("art-sync", ())
+            return dao.FencedNodeCompletion(
+                "art-sync", (),
+                out_artefact={
+                    "ref": "art-sync", "kind": "result", "payload": {"ok": True}, "url": None,
+                },
+            )
 
         async def fail_db_lookup(refs):
             raise AssertionError("a committed output must be served from the runner cache")

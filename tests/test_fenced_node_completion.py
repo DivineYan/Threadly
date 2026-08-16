@@ -2,6 +2,7 @@ import asyncio
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -11,6 +12,7 @@ from src.config import get_settings
 from src.database import close_database, get_ops_database, init_database
 from src.database.models import Artefact, Job, NodeInstance
 from src.engine import dao
+from src.engine.workflow_runner import WorkflowRunner
 
 
 def _run(scenario):
@@ -432,6 +434,48 @@ def test_runtime_preparation_fences_and_returns_reset_nodes_in_one_operation():
                 assert rejected is None
             node = await NodeInstance.aio_get_or_none(NodeInstance.id == node_id)
             assert node.status == "running"
+        finally:
+            await _cleanup(job_id)
+            await close_database()
+
+    _run(scenario)
+
+
+def test_completion_cache_uses_the_jsonb_normalized_output_value():
+    """Caching the handler object would preserve tuples and integer keys unlike a recovery reload."""
+    if not Path(os.getenv("ENV_FILE", ".env")).exists():
+        pytest.skip("integration test requires ENV_FILE")
+
+    async def scenario():
+        init_database(get_settings())
+        job_id = await _create_job(uuid4().hex)
+        node_id = await _create_node(job_id, "parent")
+        try:
+            completion = await dao.complete_owned_node(
+                job_id,
+                "worker-current",
+                node_id,
+                status="succeeded",
+                out_artefact_kind="result",
+                out_artefact_payload={"tuple": ("left", "right"), 7: "integer-key"},
+            )
+            assert completion is not None
+            assert completion.out_artefact == {
+                "ref": completion.out_artefact_ref,
+                "kind": "result",
+                "payload": {"tuple": ["left", "right"], "7": "integer-key"},
+                "url": None,
+            }
+
+            runner = WorkflowRunner(
+                SimpleNamespace(id=job_id, run_id=f"run-{job_id}", input_artefact_ref=None, extra=None),
+                SimpleNamespace(nodes=[], edges=[]),
+                worker_id="worker-current",
+            )
+            runner._cache_committed_output(completion.out_artefact)
+            cached = await runner._resolve_input_artefacts([completion.out_artefact_ref])
+            reloaded = await dao.resolve_artefacts([completion.out_artefact_ref])
+            assert cached == reloaded == [completion.out_artefact]
         finally:
             await _cleanup(job_id)
             await close_database()

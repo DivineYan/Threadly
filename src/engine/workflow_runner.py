@@ -192,16 +192,11 @@ class WorkflowRunner:
                 self._artefact_cache[artefact["ref"]] = copy.deepcopy(artefact)
         return [copy.deepcopy(self._artefact_cache[ref]) for ref in refs if ref in self._artefact_cache]
 
-    def _cache_committed_output(self, result: NodeResult, out_ref: Optional[str]) -> None:
-        """Cache only an output that the preceding database write committed."""
-        if out_ref is None or not result.out_artefact_kind:
+    def _cache_committed_output(self, artefact: Optional[dict[str, Any]]) -> None:
+        """Cache the database-normalized output returned by a committed write."""
+        if artefact is None:
             return
-        self._artefact_cache[out_ref] = {
-            "ref": out_ref,
-            "kind": result.out_artefact_kind,
-            "payload": copy.deepcopy(result.out_artefact_payload),
-            "url": result.out_artefact_url,
-        }
+        self._artefact_cache[artefact["ref"]] = copy.deepcopy(artefact)
 
     # ---- 2. 主循环: 扫 pending 节点跑 ----
 
@@ -366,7 +361,7 @@ class WorkflowRunner:
         if completion is None:
             raise JobLeaseLost(f"job {self.job.id} lease ownership lost")
         self._record_finished_node(ni, "succeeded", completion.out_artefact_ref)
-        self._cache_committed_output(result, completion.out_artefact_ref)
+        self._cache_committed_output(completion.out_artefact)
         self._record_completion_children(completion)
 
     async def _apply_result(self, ni, nd: dict, result: NodeResult) -> None:
@@ -386,7 +381,6 @@ class WorkflowRunner:
                 duration_ms=None,
             )
             self._record_finished_node(ni, "succeeded", out_ref)
-            self._cache_committed_output(result, out_ref)
             await self._schedule_downstream(ni, nd)
 
         elif result.status == "blocked":

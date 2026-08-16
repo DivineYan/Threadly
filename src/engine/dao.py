@@ -34,6 +34,7 @@ class FencedNodeCompletion:
     out_artefact_ref: Optional[str]
     created_node_ids: tuple[str, ...]
     created_nodes: tuple[dict[str, Any], ...] = ()
+    out_artefact: Optional[dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -585,10 +586,12 @@ async def _complete_owned_node_after_lock(
         row = await cursor.fetchone()
         if row is None:
             return None
+        out_artefact = row[0]
         return FencedNodeCompletion(
-            out_artefact_ref=row[0],
+            out_artefact_ref=out_artefact["ref"] if out_artefact else None,
             created_node_ids=tuple(item["id"] for item in (row[1] or ())),
             created_nodes=tuple(row[1] or ()),
+            out_artefact=out_artefact,
         )
 
     return await get_ops_database().aio_execute_sql(
@@ -610,7 +613,7 @@ async def _complete_owned_node_after_lock(
             SELECT %s, target_node.job_id, %s, target_node.node_id, %s, %s, %s, %s, %s, NOW(), NOW()
             FROM target_node
             WHERE %s
-            RETURNING ref
+            RETURNING ref, kind, payload, url
         ), finished AS (
             UPDATE node_instance AS n
             SET status = %s,
@@ -691,7 +694,9 @@ async def _complete_owned_node_after_lock(
                       in_artefact_refs, leaf_ref, leaf_action
         )
         SELECT
-            (SELECT ref FROM artefact) AS out_artefact_ref,
+            (SELECT jsonb_build_object(
+                'ref', ref, 'kind', kind, 'payload', payload, 'url', url
+            ) FROM artefact) AS out_artefact,
             COALESCE((
                 SELECT jsonb_agg(jsonb_build_object(
                     'id', id, 'node_id', node_id, 'kind', kind, 'status', status,
