@@ -22,6 +22,8 @@ from src.config import get_settings
 from src.database.models import LeafRegistration
 from src.leaf.circuit_breaker import CircuitBreaker
 from src.leaf.config_cache import LeafStaticConfig, leaf_config_cache
+from src.leaf.rate_limiter import leaf_rate_limiter
+from src.engine.redis_client import redis_cache
 
 
 class LeafCallError(Exception):
@@ -67,50 +69,61 @@ class LeafClient:
             raise LeafCallError(f"叶子 {leaf_code} 未注册")
 
         breaker = _breakers.get(leaf_code)
-        if not breaker.allow():
+        if not await breaker.allow():
             raise LeafCallError(f"叶子 {leaf_code} 熔断中(fail-fast)")
 
-        # LEAF_MOCK: 不真发 HTTP, 按 action 返回 mock 数据. 仍记 success 保持熔断器正常.
-        # 但已配真实 base_url(非 localhost 黑洞)的叶子不拦 → 让真 adapter(如 review 源)走真.
-        is_blackhole = (reg.base_url or "").startswith("http://localhost:9")
-        if os.getenv("LEAF_MOCK", "").lower() in ("1", "true", "yes") and is_blackhole:
-            if breaker.record_success():
-                await _persist_breaker(leaf_code, breaker)
-            return _mock_response(leaf_code, action, payload, idempotency_key)
+        # M6: 全局并发限流(跨 Worker). limit=None 不限; Redis 挂降级放行.
+        # 租约 TTL 略大于调用超时, 保证正常调用结束前不过期, 崩溃则 TTL 回收名额.
+        timeout_ms = reg.timeout_ms or 30000
+        lease_ttl = max(int(timeout_ms / 1000) + 10, 30)
+        concurrency_limit = getattr(reg, "concurrency_limit", None)
+        token = await leaf_rate_limiter.acquire(leaf_code, concurrency_limit, lease_ttl)
 
-        url = f"{reg.base_url.rstrip('/')}/{action.lstrip('/')}"
-        headers = _build_headers(reg, idempotency_key)
-        timeout = (reg.timeout_ms or 30000) / 1000.0
-        retries = reg.retry or 0
-
-        last_err: Optional[str] = None
-        for attempt in range(retries + 1):
-            try:
-                resp = await self._http.request(
-                    method, url, json=payload, headers=headers, timeout=timeout,
-                )
-                if resp.is_success:
-                    if breaker.record_success():
-                        await _persist_breaker(leaf_code, breaker)
-                    return resp.json() if resp.content else {}
-                last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
-                # 5xx 才算熔断计数; 4xx(限流/参数错) 重试意义不同但仍计失败
-                if resp.status_code < 500 and resp.status_code != 429:
-                    # 业务错误(4xx 非429), 不重试
-                    breaker.record_failure()
+        try:
+            # LEAF_MOCK: 不真发 HTTP, 按 action 返回 mock 数据. 仍记 success 保持熔断器正常.
+            # 但已配真实 base_url(非 localhost 黑洞)的叶子不拦 → 让真 adapter(如 review 源)走真.
+            is_blackhole = (reg.base_url or "").startswith("http://localhost:9")
+            if os.getenv("LEAF_MOCK", "").lower() in ("1", "true", "yes") and is_blackhole:
+                if await breaker.record_success():
                     await _persist_breaker(leaf_code, breaker)
-                    raise LeafCallError(last_err)
-            except httpx.TimeoutException:
-                last_err = f"超时({timeout}s)"
-            except httpx.HTTPError as e:
-                last_err = f"网络错误: {e}"
-            # 可重试的失败: 计入熔断
-            breaker.record_failure()
-            await _persist_breaker(leaf_code, breaker)
-            if attempt < retries:
-                log.warning("叶子 {} 第{}次失败: {}, 重试", leaf_code, attempt + 1, last_err)
+                return _mock_response(leaf_code, action, payload, idempotency_key)
 
-        raise LeafCallError(f"叶子 {leaf_code} 调用失败({retries + 1}次): {last_err}")
+            url = f"{reg.base_url.rstrip('/')}/{action.lstrip('/')}"
+            headers = _build_headers(reg, idempotency_key)
+            timeout = timeout_ms / 1000.0
+            retries = reg.retry or 0
+
+            last_err: Optional[str] = None
+            for attempt in range(retries + 1):
+                try:
+                    resp = await self._http.request(
+                        method, url, json=payload, headers=headers, timeout=timeout,
+                    )
+                    if resp.is_success:
+                        if await breaker.record_success():
+                            await _persist_breaker(leaf_code, breaker)
+                        return resp.json() if resp.content else {}
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                    # 5xx 才算熔断计数; 4xx(限流/参数错) 重试意义不同但仍计失败
+                    if resp.status_code < 500 and resp.status_code != 429:
+                        # 业务错误(4xx 非429), 不重试
+                        await breaker.record_failure()
+                        await _persist_breaker(leaf_code, breaker)
+                        raise LeafCallError(last_err)
+                except httpx.TimeoutException:
+                    last_err = f"超时({timeout}s)"
+                except httpx.HTTPError as e:
+                    last_err = f"网络错误: {e}"
+                # 可重试的失败: 计入熔断
+                await breaker.record_failure()
+                await _persist_breaker(leaf_code, breaker)
+                if attempt < retries:
+                    log.warning("叶子 {} 第{}次失败: {}, 重试", leaf_code, attempt + 1, last_err)
+
+            raise LeafCallError(f"叶子 {leaf_code} 调用失败({retries + 1}次): {last_err}")
+        finally:
+            if token is not None:
+                await leaf_rate_limiter.release(leaf_code, token)
 
 
 def _mock_response(
@@ -185,7 +198,13 @@ def _build_headers(reg: LeafStaticConfig, idem_key: Optional[str]) -> dict[str, 
 
 
 async def _persist_breaker(leaf_code: str, breaker: CircuitBreaker) -> None:
-    """把熔断状态回写 DB(供观测 + 重启恢复). fire-and-forget 语义, 失败仅 warn."""
+    """把熔断状态回写 DB(降级态观测 + 重启恢复).
+
+    M6: 仅 Redis 降级时回写(此时内存镜像为准). Redis 正常时状态事实源在 Redis,
+    DB 观测应另接 Redis 读; 此处不写, 避免内存镜像(closed/0)覆盖真实 open 状态.
+    fire-and-forget, 失败仅 warn."""
+    if redis_cache.enabled:
+        return  # Redis 模式: 状态在 Redis, 不回写 DB(避免误导观测)
     try:
         snap = breaker.snapshot()
         opened = snap["opened_at"]

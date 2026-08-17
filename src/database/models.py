@@ -402,6 +402,7 @@ class LeafRegistration(GuardrailBaseModel):
     timeout_ms = IntegerField(default=30000)
     retry = SmallIntegerField(default=0)
     fallback_leaf_code = CharField(max_length=64, null=True)
+    concurrency_limit = IntegerField(null=True)  # M6: 全局并发上限(null=不限流)
     meta = BinaryJSONField(null=True)
 
     class Meta:

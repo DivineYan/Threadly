@@ -21,6 +21,7 @@ class LeafStaticConfig:
     timeout_ms: int
     retry: int
     fallback_leaf_code: str | None
+    concurrency_limit: int | None  # M6: 全局并发上限(null=不限流)
     meta: dict[str, Any] | None
     updated_at: datetime
 
@@ -176,6 +177,7 @@ def _to_static_config(registration: Any) -> LeafStaticConfig:
         timeout_ms=registration.timeout_ms,
         retry=registration.retry,
         fallback_leaf_code=registration.fallback_leaf_code,
+        concurrency_limit=getattr(registration, "concurrency_limit", None),
         meta=copy.deepcopy(registration.meta),
         updated_at=registration.updated_at,
     )
@@ -190,6 +192,7 @@ def _copy_config(config: LeafStaticConfig) -> LeafStaticConfig:
         timeout_ms=config.timeout_ms,
         retry=config.retry,
         fallback_leaf_code=config.fallback_leaf_code,
+        concurrency_limit=config.concurrency_limit,
         meta=copy.deepcopy(config.meta),
         updated_at=config.updated_at,
     )
@@ -204,6 +207,7 @@ def _static_config_to_dict(config: LeafStaticConfig) -> dict[str, Any]:
         "timeout_ms": config.timeout_ms,
         "retry": config.retry,
         "fallback_leaf_code": config.fallback_leaf_code,
+        "concurrency_limit": config.concurrency_limit,
         "meta": copy.deepcopy(config.meta),
         "updated_at": config.updated_at.isoformat() if config.updated_at else None,
     }
@@ -220,6 +224,7 @@ def _dict_to_static_config(data: dict[str, Any]) -> LeafStaticConfig:
         timeout_ms=data["timeout_ms"],
         retry=data["retry"],
         fallback_leaf_code=data.get("fallback_leaf_code"),
+        concurrency_limit=data.get("concurrency_limit"),
         meta=copy.deepcopy(data.get("meta")),
         updated_at=updated_at,
     )

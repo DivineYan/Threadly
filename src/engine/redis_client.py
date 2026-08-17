@@ -107,6 +107,16 @@ class RedisCache:
             log.warning("Redis DELETE 失败 key={}, 忽略: {}", key, e)
             return False
 
+    async def eval(self, script: str, keys: list[str], args: list[str]) -> Optional[Any]:
+        """执行 Lua 脚本(限流/熔断用). 降级返回 None(调用方按"放行/退化"处理)."""
+        if not self.enabled or self._client is None:
+            return None
+        try:
+            return await self._client.eval(script, len(keys), *keys, *args)
+        except RedisError as e:
+            log.warning("Redis EVAL 失败, 降级: {}", e)
+            return None
+
     async def publish(self, channel: str, message: str) -> bool:
         """广播失效通知. 禁用/异常 静默(靠 TTL 兜底)."""
         if not self.enabled or self._client is None:
