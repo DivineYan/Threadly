@@ -17,6 +17,7 @@ from typing import Optional
 
 from src.database.models import PromptVariant
 from src.services import prompt_service as ps
+from src.services import prompt_cache
 
 
 def _bucket(job_id: str) -> int:
@@ -25,18 +26,36 @@ def _bucket(job_id: str) -> int:
     return int(h[:8], 16) % 100
 
 
+def _to_variant_dict(prompt_id: str, prompt_code: str, v: Optional[dict]) -> Optional[dict]:
+    if v is None:
+        return None
+    return {
+        "prompt_id": prompt_id,
+        "prompt_code": prompt_code,
+        "variant_id": v["variant_id"],
+        "version": v["version"],
+        "body": v["body"],
+        "rollout_status": v["rollout_status"],
+    }
+
+
 async def resolve_variant(
     prompt_code: str, job_id: str,
 ) -> Optional[dict]:
-    """为该 Job 选定 variant. 返回 {variant_id, version, body, status} 或 None."""
-    prompt = await ps.get_prompt(prompt_code)
-    if prompt is None:
+    """为该 Job 选定 variant. 返回 {variant_id, version, body, status} 或 None.
+
+    M6: 候选集走 L2 缓存(prompt_cache.get_variants_cached), 本地 hash 分桶不变.
+    不缓存单 Job 路由结果.
+    """
+    candidates = await prompt_cache.get_variants_cached(prompt_code)
+    if candidates is None:
         return None
 
-    canary = await ps.get_canary_variant(prompt.id)
-    full = await ps.get_full_variant(prompt.id)
+    prompt_id = candidates["prompt_id"]
+    canary = candidates.get("canary")
+    full = candidates.get("full")
 
-    if canary and _bucket(job_id) < canary.rollout_percent:
+    if canary and _bucket(job_id) < (canary.get("rollout_percent") or 0):
         chosen = canary
     elif full:
         chosen = full
@@ -45,40 +64,38 @@ async def resolve_variant(
         chosen = canary
     else:
         # 都没有, 看 current_variant_id
-        if prompt.current_variant_id:
-            v = await ps.get_variant(prompt.current_variant_id)
-            chosen = v
-        else:
-            return None
+        current_id = candidates.get("current_variant_id")
+        if current_id:
+            v = await ps.get_variant(current_id)  # 兜底直查, 低频
+            return _to_variant_dict(prompt_id, prompt_code, _variant_obj_to_dict(v)) if v else None
+        return None
 
-    return {
-        "prompt_id": prompt.id,
-        "prompt_code": prompt.code,
-        "variant_id": chosen.id,
-        "version": chosen.version,
-        "body": chosen.body,
-        "rollout_status": chosen.rollout_status,
-    }
+    return _to_variant_dict(prompt_id, prompt_code, chosen)
 
 
 async def get_shadow_variant(prompt_code: str) -> Optional[dict]:
-    """取 rollout_status=shadow 的 variant(D 影子模式). 无则 None."""
-    prompt = await ps.get_prompt(prompt_code)
-    if prompt is None:
+    """取 rollout_status=shadow 的 variant(D 影子模式). 无则 None.
+
+    M6: 从候选集缓存取.
+    """
+    candidates = await prompt_cache.get_variants_cached(prompt_code)
+    if candidates is None:
         return None
-    q = PromptVariant.select().where(
-        (PromptVariant.prompt_id == prompt.id)
-        & (PromptVariant.rollout_status == "shadow")
-    )
-    rows = await q.aio_execute()
-    if not rows:
+    shadow = candidates.get("shadow")
+    if shadow is None:
         return None
-    v = rows[0]
+    return _to_variant_dict(candidates["prompt_id"], prompt_code, shadow)
+
+
+def _variant_obj_to_dict(v) -> Optional[dict]:
+    """PromptVariant 对象 → 缓存内 dict 形态(兜底 current_variant 直查路径用)."""
+    if v is None:
+        return None
     return {
-        "prompt_id": prompt.id, "prompt_code": prompt.code,
         "variant_id": v.id, "version": v.version, "body": v.body,
-        "rollout_status": "shadow",
+        "rollout_status": v.rollout_status, "rollout_percent": getattr(v, "rollout_percent", 0),
     }
+
 
 
 async def resolve_paired(

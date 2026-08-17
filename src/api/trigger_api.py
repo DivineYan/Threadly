@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field
 from src.engine import dao
 from src.engine.pipeline import AbortPipeline, PipelineContext, build_default_pipeline
 from src.leaf import registry as leaf_registry
+from src.leaf.config_cache import leaf_config_cache
+from src.engine.redis_client import redis_cache  # M6: leaf static L2 失效
 from src.utils import generate_id
 
 router = APIRouter(prefix="/api/v1", tags=["Trigger"])
@@ -97,6 +99,10 @@ async def create_leaf(req: LeafCreate) -> dict[str, str]:
         timeout_ms=req.timeout_ms, retry=req.retry,
         fallback_leaf_code=req.fallback_leaf_code,
     )
+    # M6: 失效 leaf static L2 + 清本地 L1
+    await redis_cache.delete(f"leaf:static:{req.code}")
+    leaf_config_cache.invalidate(req.code)
+    await redis_cache.publish(f"cfg:leaf:{req.code}", req.code)
     return {"status": "created"}
 
 

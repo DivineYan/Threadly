@@ -25,6 +25,9 @@ import src.analysis  # noqa: F401
 from src.engine.job_manager import JobManager
 from src.engine.job_reaper import JobReaper
 from src.engine.scheduler.base import DbPollScheduler
+from src.engine.redis_client import redis_cache
+from src.engine.cache_invalidator import cache_invalidator
+from src.leaf.config_cache import leaf_config_cache
 
 
 async def main() -> None:
@@ -39,8 +42,15 @@ async def main() -> None:
     db_manager = init_database(settings, databases=("ops", "guardrail"))
     # 迁移由 `python -m src.database.migrate` 单独跑, worker 只连库
 
+    # M6: Redis L2 + Pub/Sub 失效订阅. 不可用时降级直查 PG, 不阻塞启动.
+    await redis_cache.start()
+    leaf_config_cache._l2 = redis_cache  # 注入 L2(单例惰性接)
+    cache_invalidator.attach_leaf_config_cache(leaf_config_cache)
+
     mgr = JobManager(settings.engine)
+    cache_invalidator.attach_template_cache(mgr.template_cache)
     await mgr.start()
+    await cache_invalidator.start()
     reaper = JobReaper(
         poll_interval_seconds=settings.engine.reaper_poll_interval_seconds,
         max_attempts=settings.engine.max_job_attempts,
@@ -65,7 +75,9 @@ async def main() -> None:
         log.info("收到停止信号, 关闭中...")
         await sched.stop()
         await reaper.stop()
+        await cache_invalidator.stop()
         await mgr.stop()
+        await redis_cache.stop()
         await close_database()
 
 

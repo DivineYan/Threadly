@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 from src.database.models import Artefact
 from src.services import prompt_service as ps
+from src.services import prompt_cache  # M6: 候选集 L2 失效
 
 router = APIRouter(prefix="/api/v1/prompts", tags=["Prompt"])
 
@@ -94,6 +95,7 @@ async def create_variant(code: str, req: VariantCreate) -> dict:
         raise HTTPException(404, "prompt 不存在")
     v = await ps.create_variant(p.id, req.version, req.body, description=req.description)
     # 若该 prompt 还无 current/full variant, 首个直接设 draft(运营手动 rollout full)
+    await prompt_cache.invalidate(code)  # M6: 失效候选集 L2
     return {"variant": _variant_dict(v)}
 
 
@@ -107,6 +109,7 @@ async def delete_variant(code: str, variant_id: str) -> dict:
     if v is None or v.prompt_id != p.id:
         raise HTTPException(404, "variant 不存在")
     n = await ps.delete_variant(variant_id)
+    await prompt_cache.invalidate(code)  # M6: 失效候选集 L2
     return {"status": "deleted", "deleted": n}
 
 
@@ -138,6 +141,7 @@ async def rollout_variant(code: str, variant_id: str, req: RolloutReq) -> dict:
     else:  # draft/retired
         await ps.update_variant_rollout(variant_id, req.status)
     v = await ps.get_variant(variant_id)
+    await prompt_cache.invalidate(code)  # M6: 失效候选集 L2
     return {"variant": _variant_dict(v)}
 
 
@@ -150,6 +154,7 @@ async def rollback_prompt(code: str) -> dict:
         raise HTTPException(404, str(e))
     if not res["retired_variant"]:
         raise HTTPException(400, "无 canary variant 可回滚")
+    await prompt_cache.invalidate(code)  # M6: 失效候选集 L2
     return {"status": "rolled_back", **res}
 
 

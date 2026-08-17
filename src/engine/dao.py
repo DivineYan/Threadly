@@ -394,8 +394,19 @@ async def find_job_by_idempotency_key(key: str) -> Optional[Job]:
 # ---- WorkflowTemplate ----
 
 async def get_active_template(template_code: str) -> Optional[WorkflowTemplate]:
-    """加载模板. 注: Job 已绑 template_version, M2 起应按版本取; M1 取 active."""
+    """加载 active 模板(入队/解析用, 绑定 version 到 Job). 取当前指针指向的版本."""
     return await WorkflowTemplate.aio_get_or_none(WorkflowTemplate.code == template_code)
+
+
+async def get_template_by_version(
+    template_code: str, version: int
+) -> Optional[WorkflowTemplate]:
+    """按 code+version 取不可变快照(M6). Worker 执行用: 读 Job 入队时绑定的 version,
+    与 active 切换解耦, 模板发布不影响执行中 Job."""
+    return await WorkflowTemplate.aio_get_or_none(
+        (WorkflowTemplate.code == template_code)
+        & (WorkflowTemplate.version == version)
+    )
 
 
 # ---- NodeInstance ----
@@ -854,7 +865,7 @@ async def write_span(
 
 __all__ = [
     "RecoveryResult", "FencedNodeCompletion", "RuntimePreparation", "owned_job_transaction", "owned_runtime_preparation", "claim_queued_jobs", "renew_job_lease", "recover_expired_jobs", "create_job_with_input", "fetch_queued_jobs", "claim_job", "finish_job", "finish_owned_job", "get_job", "get_job_by_run",
-    "find_job_by_idempotency_key", "get_active_template",
+    "find_job_by_idempotency_key", "get_active_template", "get_template_by_version",
     "create_node_instance", "fetch_runnable_nodes", "claim_node_instance", "claim_owned_node",
     "finish_node_instance", "complete_owned_node", "get_node_instance", "get_nodes_for_job",
     "reset_running_nodes", "update_job_checkpoint", "set_job_blocked",

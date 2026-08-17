@@ -5,6 +5,7 @@ from .settings import (  # noqa: F401
     ConnectionBudgetSettings,
     DatabaseSettings,
     EngineSettings,
+    RedisSettings,
     JWTSettings,
     PasswordSettings,
     RateLimitSettings,
