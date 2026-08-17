@@ -46,6 +46,7 @@ class RedisCache:
                 decode_responses=True,
                 socket_timeout=settings.socket_timeout_seconds,
                 socket_connect_timeout=settings.socket_timeout_seconds,
+                protocol=2,  # 兼容 Redis < 6(不支持 RESP3 HELLO 握手)
             )
             await self._client.ping()
             self._enabled = True

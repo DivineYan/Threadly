@@ -120,7 +120,7 @@ class CircuitBreaker:
         self.threshold = settings.circuit_failure_threshold
         self.cooldown = settings.circuit_cooldown_seconds
         self.probes = settings.circuit_half_open_probes
-        self._ttl = settings.circuit_cooldown_seconds * 10  # 状态 key TTL
+        self._ttl = max(settings.circuit_cooldown_seconds * 10, 60)  # 状态 key TTL, 下限 60s 防 cooldown=0 致 EXPIRE 0 删 key
         # 内存降级态(Redis 不可用时用)
         self._state = "closed"
         self._failure_count = 0
