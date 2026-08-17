@@ -10,15 +10,6 @@ Cogniflow 是一个**运营后台(ops backend)**,与 `ir-ops`(管 PD agent 的�
 2. **编排**:按模板发起作业/工作流,调度叶子节点,管状态与恢复。
 3. **监控**:记录执行轨迹、对结果打标、告警、审计、成本治理。
 
-## 与 ir-ops 的关系(同构,非照抄)
-
-ir-ops 是「售后 PD agent 的运营后台」——它也不跑 PD agent,只管 PD agent 的策略/日志/权限。
-Cogniflow 把这套同构搬到跨境电商:不管具体叶子(履约 API / 生图服务 / 分析 LLM)是谁,只管它的**配置面 + 编排面 + 监控面**。
-
-- **保留**:FastAPI + peewee-async 多库、JWT、ABAC 权限(`SysPolicy`)、Skill/Prompt/Hook 配置模型、Guardrail、`PDFlowLog` 执行日志、`ModelConfig`、`CronCreate`。
-- **改造**:售后字段 → 电商维度;把「只存配置」的表接上「发起+编排+监控」的执行面。
-- **新增**:作业/工作流引擎、数据快照 lineage、prompt 灰度路由、生图/分析节点治理。
-
 ## 三条业务线(都归运营后台管,执行靠叶子)
 
 | 业务 | 叶子是谁 | 运营后台管什么 | 是否用 AI |
