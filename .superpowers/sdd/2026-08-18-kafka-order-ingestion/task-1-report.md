@@ -43,3 +43,25 @@
 - Required validation paths and checksum canonicalization are directly covered.
 - The checksum test asserts a hand-derived SHA-256 digest and verifies payload
   JSON key-order invariance; a separate test protects duplicate line detection.
+
+## Fix round 1 — snapshot scope binding
+
+### Files changed
+
+- `src/ingestion/contracts.py`: reject checksum input that spans multiple
+  `(platform, shop_id)` pairs before hashing.
+- `tests/test_order_ingestion_contracts.py`: adds mixed-platform and mixed-shop
+  rejection cases with distinct line numbers.
+
+### Command and output
+
+- `UV_CACHE_DIR=<worktree>/.uv-cache uv run --no-project --python
+  'C:\Program Files\Python310\python.exe' --with pytest --with
+  'pydantic>=2.8.0' pytest tests/test_order_ingestion_contracts.py -v` —
+  **7 passed**.
+- `black --target-version py310 --check src/ingestion
+  tests/test_order_ingestion_contracts.py` — passed.
+
+### Commit
+
+- `fix: enforce order snapshot scope`.

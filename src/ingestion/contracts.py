@@ -51,6 +51,8 @@ def snapshot_checksum(lines: Iterable[OrderLine]) -> str:
     ordered_lines = sorted(lines, key=lambda line: line.line_no)
     if len({line.line_no for line in ordered_lines}) != len(ordered_lines):
         raise ValueError("duplicate line_no in snapshot")
+    if len({(line.platform, line.shop_id) for line in ordered_lines}) > 1:
+        raise ValueError("mixed platform/shop scope in snapshot")
 
     digest = sha256()
     for line in ordered_lines:

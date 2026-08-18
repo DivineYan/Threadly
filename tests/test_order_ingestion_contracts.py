@@ -135,3 +135,26 @@ def test_snapshot_checksum_rejects_duplicate_line_numbers():
 
     with pytest.raises(ValueError, match="duplicate line_no"):
         snapshot_checksum([line, line.model_copy(update={"event_id": "line-2"})])
+
+
+@pytest.mark.parametrize("scope_update", [{"platform": "amazon"}, {"shop_id": "shop-2"}])
+def test_snapshot_checksum_rejects_mixed_platform_or_shop_scope(scope_update):
+    line = OrderLine(
+        event_id="line-1",
+        event_type="ORDER_LINE",
+        platform="shopify",
+        shop_id="shop-1",
+        batch_id="batch-1",
+        occurred_at="2026-08-18T08:01:00Z",
+        line_no=1,
+        order_id="order-1",
+        payload={},
+    )
+
+    with pytest.raises(ValueError, match="mixed platform/shop scope"):
+        snapshot_checksum(
+            [
+                line,
+                line.model_copy(update={"event_id": "line-2", "line_no": 2, **scope_update}),
+            ]
+        )
