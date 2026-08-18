@@ -178,6 +178,58 @@ class EngineSettings:
 
 
 @dataclass(frozen=True)
+class KafkaSettings:
+    """Kafka order-snapshot ingestion configuration."""
+
+    enabled: bool = False
+    bootstrap_servers: str = "127.0.0.1:9092"
+    topic: str = "order.snapshot.v1"
+    group_id: str = "cogniflow-order-ingestion-v1"
+    poll_records: int = 100
+    queue_capacity: int = 1000
+    processor_concurrency: int = 4
+    pause_high_watermark: int = 800
+    resume_low_watermark: int = 400
+    batch_deadline_seconds: int = 300
+    outbox_poll_interval_seconds: int = 1
+    reaper_poll_interval_seconds: int = 60
+
+    def __post_init__(self) -> None:
+        positive_fields = (
+            ("poll records", self.poll_records),
+            ("queue capacity", self.queue_capacity),
+            ("processor concurrency", self.processor_concurrency),
+            ("pause high watermark", self.pause_high_watermark),
+            ("batch deadline", self.batch_deadline_seconds),
+            ("outbox poll interval", self.outbox_poll_interval_seconds),
+            ("reaper poll interval", self.reaper_poll_interval_seconds),
+        )
+        if any(value <= 0 for _, value in positive_fields):
+            raise ValueError("Kafka capacities and intervals must be positive")
+        if not 0 <= self.resume_low_watermark < self.pause_high_watermark:
+            raise ValueError("Kafka resume watermark must be below pause watermark")
+        if self.pause_high_watermark > self.queue_capacity:
+            raise ValueError("Kafka pause watermark cannot exceed queue capacity")
+
+    @classmethod
+    def from_env(cls) -> "KafkaSettings":
+        return cls(
+            enabled=_bool_env("KAFKA_ENABLED", False),
+            bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:9092"),
+            topic=os.getenv("KAFKA_ORDER_TOPIC", "order.snapshot.v1"),
+            group_id=os.getenv("KAFKA_ORDER_GROUP_ID", "cogniflow-order-ingestion-v1"),
+            poll_records=_int_env("KAFKA_POLL_RECORDS", 100),
+            queue_capacity=_int_env("KAFKA_QUEUE_CAPACITY", 1000),
+            processor_concurrency=_int_env("KAFKA_PROCESSOR_CONCURRENCY", 4),
+            pause_high_watermark=_int_env("KAFKA_PAUSE_HIGH_WATERMARK", 800),
+            resume_low_watermark=_int_env("KAFKA_RESUME_LOW_WATERMARK", 400),
+            batch_deadline_seconds=_int_env("KAFKA_BATCH_DEADLINE_SECONDS", 300),
+            outbox_poll_interval_seconds=_int_env("KAFKA_OUTBOX_POLL_INTERVAL_SECONDS", 1),
+            reaper_poll_interval_seconds=_int_env("KAFKA_REAPER_POLL_INTERVAL_SECONDS", 60),
+        )
+
+
+@dataclass(frozen=True)
 class RedisSettings:
     """Redis L2 缓存配置(M6). enabled=False → 全程直查 PG(一键回退)."""
     url: str = "redis://127.0.0.1:6379/0"
@@ -239,6 +291,7 @@ class Settings:
     engine: EngineSettings
     connection_budget: ConnectionBudgetSettings = field(default_factory=ConnectionBudgetSettings)
     redis: RedisSettings = field(default_factory=RedisSettings)
+    kafka: KafkaSettings = field(default_factory=KafkaSettings)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -253,6 +306,7 @@ class Settings:
             engine=EngineSettings.from_env(),
             connection_budget=ConnectionBudgetSettings.from_env(),
             redis=RedisSettings.from_env(),
+            kafka=KafkaSettings.from_env(),
         )
 
 
@@ -269,6 +323,7 @@ __all__ = [
     "RateLimitSettings",
     "AuthSettings",
     "EngineSettings",
+    "KafkaSettings",
     "RedisSettings",
     "ConnectionBudgetSettings",
     "Settings",
