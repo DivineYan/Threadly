@@ -36,3 +36,9 @@
 - The active pointer uses the `(platform, shop_id)` composite primary key.
 - `uv.lock` is included so the dependency addition is reproducible.
 - Remaining verification is limited to applying v007 against a running local PostgreSQL instance; no database server was available here.
+
+## Review fix: Kafka auto commit
+
+- Added `KafkaSettings.enable_auto_commit: bool = False`. `KafkaSettings.from_env()` deliberately does not read an environment override, so first-version consumers cannot default to automatic offset commits.
+- Added a test that sets `KAFKA_ENABLE_AUTO_COMMIT=true` and still requires `KafkaSettings.from_env().enable_auto_commit is False`.
+- `uv run pytest tests/test_order_ingestion_settings.py tests/test_order_ingestion_schema.py -v`: PASS, 7 passed.

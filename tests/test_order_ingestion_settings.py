@@ -31,6 +31,12 @@ def test_kafka_settings_use_order_ingestion_defaults(monkeypatch):
     assert settings.resume_low_watermark < settings.pause_high_watermark
 
 
+def test_kafka_settings_never_enable_auto_commit(monkeypatch):
+    monkeypatch.setenv("KAFKA_ENABLE_AUTO_COMMIT", "true")
+
+    assert KafkaSettings.from_env().enable_auto_commit is False
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     (

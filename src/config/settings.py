@@ -185,6 +185,7 @@ class KafkaSettings:
     bootstrap_servers: str = "127.0.0.1:9092"
     topic: str = "order.snapshot.v1"
     group_id: str = "cogniflow-order-ingestion-v1"
+    enable_auto_commit: bool = False
     poll_records: int = 100
     queue_capacity: int = 1000
     processor_concurrency: int = 4
