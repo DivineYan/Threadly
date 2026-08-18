@@ -28,6 +28,7 @@ from src.engine.job_reaper import JobReaper
 from src.engine.scheduler.base import DbPollScheduler
 from src.ingestion.outbox_dispatcher import OutboxDispatcher
 from src.ingestion.consumer import KafkaOrderConsumer
+from src.ingestion.reaper import SnapshotReaper
 from src.ingestion.service import process_event
 from src.engine.redis_client import redis_cache
 from src.engine.cache_invalidator import cache_invalidator
@@ -60,6 +61,10 @@ async def main() -> None:
         max_attempts=settings.engine.max_job_attempts,
     )
     await reaper.start()
+    snapshot_reaper = SnapshotReaper(
+        poll_interval_seconds=settings.kafka.reaper_poll_interval_seconds
+    )
+    await snapshot_reaper.start()
     outbox_dispatcher = OutboxDispatcher(
         poll_interval_seconds=settings.kafka.outbox_poll_interval_seconds
     )
@@ -88,6 +93,7 @@ async def main() -> None:
         if kafka_consumer is not None:
             await kafka_consumer.stop()
         await outbox_dispatcher.stop()
+        await snapshot_reaper.stop()
         await sched.stop()
         await reaper.stop()
         await cache_invalidator.stop()

@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Mapping
 
+from loguru import logger as log
+
 from src.config import get_settings
 from src.database import get_ops_database
 from src.engine import dao
@@ -44,6 +46,12 @@ async def process_event(
             offset,
         )
         if not inserted:
+            log.bind(
+                event_id=event.event_id,
+                topic=topic,
+                partition=partition,
+                offset=offset,
+            ).info("Kafka order event deduplicated")
             return ProcessResult(duplicate=True, snapshot_id=None, ready=False)
 
         snapshot = await dao.lock_order_snapshot(event.platform, event.shop_id, event.batch_id)
@@ -65,6 +73,13 @@ async def process_event(
                 snapshot = await dao.lock_order_snapshot(
                     event.platform, event.shop_id, event.batch_id
                 )
+                log.bind(
+                    snapshot_id=candidate_id,
+                    platform=event.platform,
+                    shop_id=event.shop_id,
+                    batch_id=event.batch_id,
+                    snapshot_state="RECEIVING",
+                ).info("Order snapshot state changed")
             assert snapshot is not None
             return ProcessResult(
                 duplicate=False,
@@ -142,6 +157,15 @@ async def process_event(
         )
         if valid:
             await dao.activate_ready_order_snapshot(snapshot.id)
+        log.bind(
+            snapshot_id=snapshot.id,
+            platform=snapshot.platform,
+            shop_id=snapshot.shop_id,
+            batch_id=snapshot.batch_id,
+            snapshot_state=status,
+            expected_count=snapshot.expected_count,
+            received_count=snapshot.received_count,
+        ).info("Order snapshot state changed")
         return ProcessResult(duplicate=False, snapshot_id=snapshot.id, ready=valid)
 
 

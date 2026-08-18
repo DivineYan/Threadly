@@ -154,10 +154,30 @@ class KafkaOrderConsumer:
                 continue
 
             for topic_partition, records in batches.items():
+                if not records:
+                    continue
                 for record in records:
                     if self._stopping.is_set():
                         return
                     await self._accept(topic_partition, record)
+                self._log_lag(topic_partition, records[-1])
+
+    def _log_lag(self, topic_partition: TopicPartition, record: Any) -> None:
+        consumer = self._consumer
+        highwater = getattr(consumer, "highwater", None)
+        if not callable(highwater):
+            return
+        end_offset = highwater(topic_partition)
+        if end_offset is None:
+            return
+        lag = max(0, int(end_offset) - int(record.offset) - 1)
+        log.bind(
+            topic=topic_partition.topic,
+            partition=topic_partition.partition,
+            offset=int(record.offset),
+            highwater=int(end_offset),
+            lag=lag,
+        ).info("Kafka order consumer lag")
 
     async def _accept(self, topic_partition: TopicPartition, record: Any) -> None:
         state = self._partition_states.setdefault(topic_partition, _PartitionState())
