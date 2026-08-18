@@ -1032,6 +1032,71 @@ async def finish_snapshot_validation(
     )
 
 
+async def activate_ready_order_snapshot(snapshot_id: str) -> None:
+    """Point the scope at a ready snapshot and enqueue its trigger exactly once."""
+    await get_ops_database().aio_execute_sql(
+        """
+        WITH ready_snapshot AS MATERIALIZED (
+            SELECT id, platform, shop_id, batch_id
+            FROM order_snapshot
+            WHERE id = %s AND status = 'READY'
+        ), activated AS (
+            INSERT INTO active_order_snapshot (
+                platform, shop_id, snapshot_id, created_at, updated_at
+            )
+            SELECT platform, shop_id, id, NOW(), NOW()
+            FROM ready_snapshot
+            ON CONFLICT (platform, shop_id) DO UPDATE
+            SET snapshot_id = EXCLUDED.snapshot_id, updated_at = NOW()
+            RETURNING snapshot_id
+        )
+        INSERT INTO outbox_event (
+            aggregate_type, aggregate_id, event_type, payload, status,
+            created_at, updated_at
+        )
+        SELECT
+            'ORDER_SNAPSHOT', ready.id, 'SNAPSHOT_READY',
+            jsonb_build_object(
+                'snapshot_id', ready.id,
+                'platform', ready.platform,
+                'shop_id', ready.shop_id,
+                'batch_id', ready.batch_id
+            ),
+            'PENDING', NOW(), NOW()
+        FROM ready_snapshot AS ready
+        JOIN activated AS active ON active.snapshot_id = ready.id
+        ON CONFLICT (aggregate_type, aggregate_id, event_type) DO NOTHING
+        """,
+        (snapshot_id,),
+    )
+
+
+async def get_active_order_snapshot(
+    platform: str,
+    shop_id: str,
+) -> Optional[OrderSnapshot]:
+    """Return the active snapshot only while it is ready for downstream work."""
+
+    async def fetch_snapshot(database, cursor):  # noqa: ARG001
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        columns = [column.name for column in cursor.description]
+        return OrderSnapshot(**dict(zip(columns, row)))
+
+    return await get_ops_database().aio_execute_sql(
+        """
+        SELECT snapshot.*
+        FROM active_order_snapshot AS active
+        JOIN order_snapshot AS snapshot ON snapshot.id = active.snapshot_id
+        WHERE active.platform = %s AND active.shop_id = %s
+          AND snapshot.status IN ('READY', 'TRIGGERED')
+        """,
+        (platform, shop_id),
+        fetch_results=fetch_snapshot,
+    )
+
+
 async def expire_receiving_order_snapshots(now: datetime) -> int:
     """Expire only incomplete manifests whose deadline has passed."""
     return await (
@@ -1052,5 +1117,6 @@ __all__ = [
     "lock_order_snapshot", "insert_order_snapshot_line",
     "increment_snapshot_received_count", "read_order_snapshot_lines",
     "set_snapshot_verifying", "finish_snapshot_validation",
+    "activate_ready_order_snapshot", "get_active_order_snapshot",
     "expire_receiving_order_snapshots",
 ]

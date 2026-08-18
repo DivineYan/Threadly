@@ -140,6 +140,8 @@ async def process_event(
             expected_checksum=event.checksum,
             actual_checksum=actual_checksum,
         )
+        if valid:
+            await dao.activate_ready_order_snapshot(snapshot.id)
         return ProcessResult(duplicate=False, snapshot_id=snapshot.id, ready=valid)
 
 
