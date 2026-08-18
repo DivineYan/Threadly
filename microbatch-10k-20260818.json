@@ -1,0 +1,12 @@
+{
+  "run_id": "microbatch-10k-20260818",
+  "rows": 10000,
+  "elapsed_seconds": 13.7905,
+  "rows_per_second": 725.14,
+  "ready_latency_p50_ms": 350.86,
+  "ready_latency_p95_ms": 350.86,
+  "ready_latency_p99_ms": 350.86,
+  "duplicate_count": 0,
+  "invalid_count": 0,
+  "snapshot_status": "READY"
+}
