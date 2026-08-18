@@ -95,7 +95,7 @@ def test_dispatcher_rerun_keeps_one_job():
     asyncio.run(scenario())
 
 
-def test_crash_after_job_creation_converges_to_one_job_and_published_outbox():
+def test_process_exit_after_job_creation_converges_to_one_job_and_published_outbox():
     async def scenario():
         pipeline = _IdempotentPipeline()
         dispatcher = _MemoryDispatcher(pipeline, fail_completion_once=True)
@@ -109,5 +109,9 @@ def test_crash_after_job_creation_converges_to_one_job_and_published_outbox():
         assert dispatcher.status == "PUBLISHED"
         assert dispatcher.job_id == "job-1"
         assert len(pipeline.jobs) == 1
+        assert len(pipeline.contexts) == 2
+        assert {
+            context.idempotency_key for context in pipeline.contexts
+        } == {"order-snapshot:snapshot-1"}
 
     asyncio.run(scenario())

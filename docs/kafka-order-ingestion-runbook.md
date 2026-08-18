@@ -97,6 +97,19 @@ Do not record a result unless the local Kafka broker, worker, and PostgreSQL mig
 
 ## Fault injection
 
+The automated recovery suite covers the four transaction-boundary failures that must remain safe:
+
+```powershell
+uv run pytest tests/test_order_ingestion_consumer.py tests/test_order_ingestion_outbox.py -v
+```
+
+It verifies that a database failure before commit leaves the Kafka offset uncommitted, replay after a
+database commit but before an offset commit is idempotent, replay after Job creation but before Outbox
+completion converges to one Job, and a rebalance waits for slow in-flight processing before committing
+and releasing the revoked partition.
+
+For an end-to-end process kill against real Kafka and PostgreSQL:
+
 1. Start the worker and launch the benchmark with a fresh `--run-id`.
 2. Stop the worker during line production, then restart it with the same environment.
 3. Verify the batch reaches `READY` or `TRIGGERED`, only one row exists per `ingestion_event.event_id`,

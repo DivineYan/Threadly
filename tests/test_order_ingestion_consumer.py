@@ -56,6 +56,12 @@ class _FakeConsumer:
         return {}
 
     async def commit(self, offsets):
+        commit_started = getattr(self, "commit_started", None)
+        if commit_started is not None:
+            commit_started.set()
+        commit_release = getattr(self, "commit_release", None)
+        if commit_release is not None:
+            await commit_release.wait()
         self.commits.append(offsets)
 
     def pause(self, *partitions):
@@ -175,6 +181,109 @@ def test_failed_record_blocks_later_partition_offset_commit():
         await _wait_until(lambda: consumer._queue.empty())
 
         assert fake.commits == []
+        await consumer.stop()
+
+    asyncio.run(scenario())
+
+
+def test_database_failure_before_commit_leaves_offset_uncommitted_for_replay():
+    async def scenario():
+        _FakeConsumer.records = [_record(15)]
+        attempted = asyncio.Event()
+
+        async def process(event, metadata):
+            attempted.set()
+            raise ConnectionError("database unavailable before transaction commit")
+
+        consumer = consumer_module.KafkaOrderConsumer(_settings(), process)
+        await consumer.start()
+        fake = _FakeConsumer.instances[0]
+        await attempted.wait()
+        await _wait_until(
+            lambda: _FakeConsumer.partition in consumer._failed_partitions
+        )
+
+        assert fake.commits == []
+        await consumer.stop()
+
+    asyncio.run(scenario())
+
+
+def test_process_exit_after_database_commit_replays_idempotently_before_offset_commit():
+    async def scenario():
+        record = _record(25)
+        _FakeConsumer.records = [record]
+        persisted_event_ids = set()
+        processing_attempts = 0
+
+        async def process(event, metadata):
+            nonlocal processing_attempts
+            processing_attempts += 1
+            persisted_event_ids.add(event.event_id)
+
+        first_consumer = consumer_module.KafkaOrderConsumer(_settings(), process)
+        await first_consumer.start()
+        first_fake = _FakeConsumer.instances[0]
+        first_fake.commit_started = asyncio.Event()
+        first_fake.commit_release = asyncio.Event()
+        await first_fake.commit_started.wait()
+
+        assert persisted_event_ids == {"event-25"}
+        assert first_fake.commits == []
+
+        first_consumer._consume_task.cancel()
+        for task in first_consumer._processor_tasks:
+            task.cancel()
+        await asyncio.gather(
+            first_consumer._consume_task,
+            *first_consumer._processor_tasks,
+            return_exceptions=True,
+        )
+        await first_fake.stop()
+
+        _FakeConsumer.records = [record]
+        second_consumer = consumer_module.KafkaOrderConsumer(_settings(), process)
+        await second_consumer.start()
+        second_fake = _FakeConsumer.instances[1]
+        await _wait_until(lambda: len(second_fake.commits) == 1)
+
+        assert persisted_event_ids == {"event-25"}
+        assert processing_attempts == 2
+        assert second_fake.commits[0][_FakeConsumer.partition] == 26
+        await second_consumer.stop()
+
+    asyncio.run(scenario())
+
+
+def test_rebalance_during_slow_processing_waits_then_commits_revoked_partition():
+    async def scenario():
+        _FakeConsumer.records = [_record(30)]
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def process(event, metadata):
+            entered.set()
+            await release.wait()
+
+        consumer = consumer_module.KafkaOrderConsumer(
+            _settings(processor_concurrency=1), process
+        )
+        await consumer.start()
+        fake = _FakeConsumer.instances[0]
+        await entered.wait()
+
+        revoke = asyncio.create_task(
+            fake.listener.on_partitions_revoked({_FakeConsumer.partition})
+        )
+        await asyncio.sleep(0)
+        assert not revoke.done()
+        assert fake.commits == []
+
+        release.set()
+        await revoke
+
+        assert fake.commits == [{_FakeConsumer.partition: 31}]
+        assert _FakeConsumer.partition not in consumer._partition_states
         await consumer.stop()
 
     asyncio.run(scenario())
