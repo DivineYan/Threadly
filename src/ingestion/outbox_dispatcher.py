@@ -135,6 +135,12 @@ class OutboxDispatcher:
                     WHERE event.aggregate_type = 'ORDER_SNAPSHOT'
                       AND event.event_type = 'SNAPSHOT_READY'
                       AND event.status IN ('PENDING', 'PROCESSING')
+                      AND EXISTS (
+                          SELECT 1
+                          FROM order_snapshot AS candidate_snapshot
+                          WHERE candidate_snapshot.id = event.aggregate_id
+                            AND candidate_snapshot.status IN ('READY', 'TRIGGERED')
+                      )
                     ORDER BY event.id
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
