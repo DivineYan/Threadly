@@ -21,6 +21,7 @@ from src.database.models import LeafRegistration, Prompt, PromptVariant, Sensiti
 from src.fulfillment.templates import FULFILLMENT_V1
 from src.imagegen.templates import IMAGE_GEN_V1
 from src.analysis.templates import ANALYSIS_V1
+from src.orders.templates import seed_template as seed_order_ingestion_template
 
 
 async def seed_template() -> None:
@@ -170,6 +171,7 @@ async def main() -> None:
     await seed_leaves()
     await seed_imagegen()
     await seed_analysis()
+    await seed_order_ingestion_template()
     log.info("M3 初始化完成. LEAF_MOCK=true 跑分析管线.")
     await close_database()
 

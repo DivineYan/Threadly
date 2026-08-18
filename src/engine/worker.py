@@ -22,9 +22,11 @@ from src.database.connection_budget import validate_connection_budget
 import src.fulfillment  # noqa: F401  触发节点 handler 注册
 import src.imagegen  # noqa: F401
 import src.analysis  # noqa: F401
+import src.orders  # noqa: F401
 from src.engine.job_manager import JobManager
 from src.engine.job_reaper import JobReaper
 from src.engine.scheduler.base import DbPollScheduler
+from src.ingestion.outbox_dispatcher import OutboxDispatcher
 from src.engine.redis_client import redis_cache
 from src.engine.cache_invalidator import cache_invalidator
 from src.leaf.config_cache import leaf_config_cache
@@ -56,6 +58,10 @@ async def main() -> None:
         max_attempts=settings.engine.max_job_attempts,
     )
     await reaper.start()
+    outbox_dispatcher = OutboxDispatcher(
+        poll_interval_seconds=settings.kafka.outbox_poll_interval_seconds
+    )
+    await outbox_dispatcher.start()
     # M3: DbPollScheduler(cron 触发, 补 M1 第 8 项)
     sched = DbPollScheduler(poll_interval=settings.engine.queue_poll_interval_seconds)
     await sched.start()
@@ -73,6 +79,7 @@ async def main() -> None:
         await stop.wait()
     finally:
         log.info("收到停止信号, 关闭中...")
+        await outbox_dispatcher.stop()
         await sched.stop()
         await reaper.stop()
         await cache_invalidator.stop()
