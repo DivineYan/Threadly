@@ -27,6 +27,8 @@ from src.engine.job_manager import JobManager
 from src.engine.job_reaper import JobReaper
 from src.engine.scheduler.base import DbPollScheduler
 from src.ingestion.outbox_dispatcher import OutboxDispatcher
+from src.ingestion.consumer import KafkaOrderConsumer
+from src.ingestion.service import process_event
 from src.engine.redis_client import redis_cache
 from src.engine.cache_invalidator import cache_invalidator
 from src.leaf.config_cache import leaf_config_cache
@@ -62,6 +64,10 @@ async def main() -> None:
         poll_interval_seconds=settings.kafka.outbox_poll_interval_seconds
     )
     await outbox_dispatcher.start()
+    kafka_consumer = None
+    if settings.kafka.enabled:
+        kafka_consumer = KafkaOrderConsumer(settings.kafka, process_event)
+        await kafka_consumer.start()
     # M3: DbPollScheduler(cron 触发, 补 M1 第 8 项)
     sched = DbPollScheduler(poll_interval=settings.engine.queue_poll_interval_seconds)
     await sched.start()
@@ -79,6 +85,8 @@ async def main() -> None:
         await stop.wait()
     finally:
         log.info("收到停止信号, 关闭中...")
+        if kafka_consumer is not None:
+            await kafka_consumer.stop()
         await outbox_dispatcher.stop()
         await sched.stop()
         await reaper.stop()
