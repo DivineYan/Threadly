@@ -37,6 +37,8 @@ The worker needs the normal database variables in `.env`, plus:
 | `KAFKA_POLL_RECORDS` | `100` | Maximum records fetched per poll. |
 | `KAFKA_QUEUE_CAPACITY` | `1000` | In-process bounded queue size. |
 | `KAFKA_PROCESSOR_CONCURRENCY` | `4` | Concurrent processors across partitions. |
+| `KAFKA_MICROBATCH_SIZE` | `250` | Maximum contiguous `ORDER_LINE` rows per database transaction. |
+| `KAFKA_MICROBATCH_FLUSH_TIMEOUT_MS` | `100` | Maximum time to hold an incomplete line microbatch. |
 | `KAFKA_PAUSE_HIGH_WATERMARK` | `800` | Queue size that pauses assigned partitions. |
 | `KAFKA_RESUME_LOW_WATERMARK` | `400` | Queue size that resumes paused partitions. |
 | `KAFKA_BATCH_DEADLINE_SECONDS` | `300` | Deadline assigned on `BATCH_STARTED`. |

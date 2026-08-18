@@ -17,12 +17,16 @@ from src.ingestion.contracts import BatchCompleted, BatchStarted, OrderLine, par
 
 Event = BatchStarted | OrderLine | BatchCompleted
 Processor = Callable[[Event, dict[str, str | int]], Awaitable[Any]]
+BatchProcessor = Callable[
+    [list[tuple[Event, dict[str, str | int]]]], Awaitable[Any]
+]
 
 
 @dataclass
 class _TrackedRecord:
     topic_partition: TopicPartition
     record: Any
+    event: Event | None = None
     completed: bool = False
     succeeded: bool = False
 
@@ -41,6 +45,19 @@ class _PartitionState:
         self.drained.set()
 
 
+@dataclass
+class _QueuedBatch:
+    topic_partition: TopicPartition
+    records: list[_TrackedRecord]
+
+
+@dataclass
+class _PendingBatch:
+    records: list[_TrackedRecord]
+    scope: tuple[str, str, str]
+    opened_at: float
+
+
 class _RebalanceListener(ConsumerRebalanceListener):
     def __init__(self, owner: "KafkaOrderConsumer") -> None:
         self._owner = owner
@@ -55,10 +72,17 @@ class _RebalanceListener(ConsumerRebalanceListener):
 class KafkaOrderConsumer:
     """Consume validated order events without committing unfinished offsets."""
 
-    def __init__(self, settings: KafkaSettings, process_event: Processor) -> None:
+    def __init__(
+        self,
+        settings: KafkaSettings,
+        process_event: Processor,
+        *,
+        process_batch: BatchProcessor | None = None,
+    ) -> None:
         self.settings = settings
         self.process_event = process_event
-        self._queue: asyncio.Queue[_TrackedRecord] = asyncio.Queue(
+        self.process_batch = process_batch
+        self._queue: asyncio.Queue[_QueuedBatch] = asyncio.Queue(
             maxsize=settings.queue_capacity
         )
         self._consumer: AIOKafkaConsumer | None = None
@@ -68,6 +92,7 @@ class KafkaOrderConsumer:
         self._commit_lock = asyncio.Lock()
         self._partition_states: dict[TopicPartition, _PartitionState] = {}
         self._partition_locks: dict[TopicPartition, asyncio.Lock] = {}
+        self._pending_batches: dict[TopicPartition, _PendingBatch] = {}
         self._backpressure_paused: set[TopicPartition] = set()
         self._failed_partitions: set[TopicPartition] = set()
         self._revoking_partitions: set[TopicPartition] = set()
@@ -131,6 +156,7 @@ class KafkaOrderConsumer:
         self._consumer = None
         self._partition_states.clear()
         self._partition_locks.clear()
+        self._pending_batches.clear()
         self._backpressure_paused.clear()
         self._failed_partitions.clear()
         self._revoking_partitions.clear()
@@ -138,29 +164,33 @@ class KafkaOrderConsumer:
 
     async def _consume_loop(self) -> None:
         assert self._consumer is not None
-        while not self._stopping.is_set():
-            try:
-                batches = await self._consumer.getmany(
-                    timeout_ms=1000,
-                    max_records=self.settings.poll_records,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                if self._stopping.is_set():
-                    break
-                log.exception("Kafka order poll failed")
-                await asyncio.sleep(1)
-                continue
-
-            for topic_partition, records in batches.items():
-                if not records:
-                    continue
-                for record in records:
+        try:
+            while not self._stopping.is_set():
+                try:
+                    batches = await self._consumer.getmany(
+                        timeout_ms=self.settings.microbatch_flush_timeout_ms,
+                        max_records=self.settings.poll_records,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
                     if self._stopping.is_set():
-                        return
-                    await self._accept(topic_partition, record)
-                self._log_lag(topic_partition, records[-1])
+                        break
+                    log.exception("Kafka order poll failed")
+                    await asyncio.sleep(1)
+                    continue
+
+                for topic_partition, records in batches.items():
+                    if not records:
+                        continue
+                    for record in records:
+                        if self._stopping.is_set():
+                            return
+                        await self._accept(topic_partition, record)
+                    self._log_lag(topic_partition, records[-1])
+                await self._flush_expired_batches()
+        finally:
+            await self._flush_pending_batches(set(self._pending_batches))
 
     def _log_lag(self, topic_partition: TopicPartition, record: Any) -> None:
         consumer = self._consumer
@@ -185,37 +215,102 @@ class KafkaOrderConsumer:
         state.records.append(tracked)
         state.processing += 1
         state.drained.clear()
-        await self._queue.put(tracked)
+        try:
+            tracked.event = self._decode_event(record.value)
+        except Exception:
+            await self._flush_pending_batch(topic_partition)
+            await self._queue.put(_QueuedBatch(topic_partition, [tracked]))
+            self._apply_backpressure()
+            return
+
+        if isinstance(tracked.event, OrderLine) and self.process_batch is not None:
+            scope = (
+                tracked.event.platform,
+                tracked.event.shop_id,
+                tracked.event.batch_id,
+            )
+            pending = self._pending_batches.get(topic_partition)
+            if pending is not None and pending.scope != scope:
+                await self._flush_pending_batch(topic_partition)
+                pending = None
+            if pending is None:
+                pending = _PendingBatch(
+                    records=[], scope=scope, opened_at=asyncio.get_running_loop().time()
+                )
+                self._pending_batches[topic_partition] = pending
+            pending.records.append(tracked)
+            if len(pending.records) >= self.settings.microbatch_size:
+                await self._flush_pending_batch(topic_partition)
+        else:
+            await self._flush_pending_batch(topic_partition)
+            await self._queue.put(_QueuedBatch(topic_partition, [tracked]))
         self._apply_backpressure()
+
+    async def _flush_pending_batch(self, topic_partition: TopicPartition) -> None:
+        pending = self._pending_batches.pop(topic_partition, None)
+        if pending is not None and pending.records:
+            await self._queue.put(_QueuedBatch(topic_partition, pending.records))
+
+    async def _flush_pending_batches(
+        self, partitions: set[TopicPartition]
+    ) -> None:
+        for topic_partition in partitions:
+            await self._flush_pending_batch(topic_partition)
+
+    async def _flush_expired_batches(self) -> None:
+        now = asyncio.get_running_loop().time()
+        timeout = self.settings.microbatch_flush_timeout_ms / 1000
+        expired = {
+            topic_partition
+            for topic_partition, pending in self._pending_batches.items()
+            if now - pending.opened_at >= timeout
+        }
+        await self._flush_pending_batches(expired)
 
     async def _processor_loop(self) -> None:
         while True:
-            tracked = await self._queue.get()
+            batch = await self._queue.get()
             succeeded = False
             try:
                 partition_lock = self._partition_locks.setdefault(
-                    tracked.topic_partition, asyncio.Lock()
+                    batch.topic_partition, asyncio.Lock()
                 )
                 async with partition_lock:
-                    event = self._decode_event(tracked.record.value)
-                    metadata = {
-                        "topic": str(tracked.record.topic),
-                        "partition": int(tracked.record.partition),
-                        "offset": tracked.offset,
-                    }
-                    await self.process_event(event, metadata)
+                    records = [
+                        (
+                            tracked.event
+                            if tracked.event is not None
+                            else self._decode_event(tracked.record.value),
+                            {
+                                "topic": str(tracked.record.topic),
+                                "partition": int(tracked.record.partition),
+                                "offset": tracked.offset,
+                            },
+                        )
+                        for tracked in batch.records
+                    ]
+                    if self.process_batch is not None and all(
+                        isinstance(event, OrderLine) for event, _ in records
+                    ):
+                        await self.process_batch(records)
+                    else:
+                        for event, metadata in records:
+                            await self.process_event(event, metadata)
                     succeeded = True
             except asyncio.CancelledError:
                 raise
             except Exception:
+                first = batch.records[0]
+                last = batch.records[-1]
                 log.exception(
-                    "Kafka order event failed topic={} partition={} offset={}",
-                    tracked.record.topic,
-                    tracked.record.partition,
-                    tracked.offset,
+                    "Kafka order event batch failed topic={} partition={} offsets={}-{}",
+                    first.record.topic,
+                    first.record.partition,
+                    first.offset,
+                    last.offset,
                 )
             finally:
-                await self._complete(tracked, succeeded)
+                await self._complete_batch(batch, succeeded)
                 self._queue.task_done()
                 self._apply_backpressure()
 
@@ -229,18 +324,19 @@ class KafkaOrderConsumer:
             raise ValueError("Kafka order event value must be a JSON object")
         return parse_event(value)
 
-    async def _complete(self, tracked: _TrackedRecord, succeeded: bool) -> None:
-        state = self._partition_states[tracked.topic_partition]
-        tracked.completed = True
-        tracked.succeeded = succeeded
-        state.processing -= 1
+    async def _complete_batch(self, batch: _QueuedBatch, succeeded: bool) -> None:
+        state = self._partition_states[batch.topic_partition]
+        for tracked in batch.records:
+            tracked.completed = True
+            tracked.succeeded = succeeded
+        state.processing -= len(batch.records)
         if state.processing == 0:
             state.drained.set()
 
         if not succeeded:
-            self._failed_partitions.add(tracked.topic_partition)
-            self._pause({tracked.topic_partition})
-        await self._commit_ready({tracked.topic_partition})
+            self._failed_partitions.add(batch.topic_partition)
+            self._pause({batch.topic_partition})
+        await self._commit_ready({batch.topic_partition})
 
     async def _commit_ready(self, partitions: set[TopicPartition]) -> None:
         consumer = self._consumer
@@ -278,12 +374,15 @@ class KafkaOrderConsumer:
         if consumer is None:
             return
         assigned = set(consumer.assignment())
-        if self._queue.qsize() >= self.settings.pause_high_watermark:
+        buffered_records = sum(
+            state.processing for state in self._partition_states.values()
+        )
+        if buffered_records >= self.settings.pause_high_watermark:
             to_pause = assigned - self._backpressure_paused
             self._pause(to_pause)
             self._backpressure_paused.update(to_pause)
             return
-        if self._queue.qsize() <= self.settings.resume_low_watermark:
+        if buffered_records <= self.settings.resume_low_watermark:
             to_resume = (
                 self._backpressure_paused
                 & assigned
@@ -301,6 +400,7 @@ class KafkaOrderConsumer:
     async def _on_partitions_revoked(self, partitions: set[TopicPartition]) -> None:
         self._revoking_partitions.update(partitions)
         self._pause(partitions)
+        await self._flush_pending_batches(partitions)
         drain_events = [
             state.drained
             for topic_partition in partitions
@@ -312,6 +412,7 @@ class KafkaOrderConsumer:
         for topic_partition in partitions:
             self._partition_states.pop(topic_partition, None)
             self._partition_locks.pop(topic_partition, None)
+            self._pending_batches.pop(topic_partition, None)
         self._backpressure_paused.difference_update(partitions)
         self._failed_partitions.difference_update(partitions)
         self._revoking_partitions.difference_update(partitions)

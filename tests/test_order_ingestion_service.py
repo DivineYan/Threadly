@@ -10,7 +10,7 @@ from src.config import get_settings
 from src.database import close_database, init_database
 from src.database.models import IngestionEvent, OrderSnapshot, OrderSnapshotLine
 from src.ingestion.contracts import BatchCompleted, BatchStarted, OrderLine, snapshot_checksum
-from src.ingestion.service import expire_incomplete_snapshots, process_event
+from src.ingestion.service import expire_incomplete_snapshots, process_event, process_event_batch
 
 
 def _require_database() -> None:
@@ -144,6 +144,54 @@ def test_repeated_logical_line_does_not_increase_received_count():
             assert repeated_result.duplicate is False
             assert snapshot.received_count == 1
             assert len(lines) == 1
+        finally:
+            await _cleanup(token)
+            await close_database()
+
+    _run(scenario)
+
+
+def test_line_microbatch_persists_unique_inbox_and_lines_once():
+    _require_database()
+
+    async def scenario():
+        init_database(get_settings(), databases=("ops",))
+        token = uuid4().hex
+        started = _started(token)
+        lines = [_line(started, line_no) for line_no in (1, 2, 3)]
+        repeated_line = lines[0].model_copy(update={"event_id": f"retry-{token}"})
+        delivered_lines = [lines[0], repeated_line, *lines[1:]]
+        records = [
+            (line, _metadata(offset))
+            for offset, line in enumerate(delivered_lines, start=501)
+        ]
+        try:
+            started_result = await process_event(started, _metadata(500))
+            first = await process_event_batch(records)
+            second = await process_event_batch(records)
+
+            snapshot = await OrderSnapshot.aio_get(
+                OrderSnapshot.id == started_result.snapshot_id
+            )
+            persisted_lines = await (
+                OrderSnapshotLine.select()
+                .where(OrderSnapshotLine.snapshot_id == snapshot.id)
+                .aio_execute()
+            )
+            inbox = await (
+                IngestionEvent.select()
+                .where(
+                    IngestionEvent.event_id.in_(
+                        [line.event_id for line in delivered_lines]
+                    )
+                )
+                .aio_execute()
+            )
+            assert [result.duplicate for result in first] == [False] * 4
+            assert [result.duplicate for result in second] == [True] * 4
+            assert snapshot.received_count == 3
+            assert len(persisted_lines) == 3
+            assert len(inbox) == 4
         finally:
             await _cleanup(token)
             await close_database()

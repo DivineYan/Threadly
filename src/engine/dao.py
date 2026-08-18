@@ -896,6 +896,35 @@ async def insert_ingestion_event(
     )
 
 
+async def insert_ingestion_events(
+    rows: Sequence[tuple[str, str, int, int]],
+) -> list[tuple[str, str, int, int]]:
+    """Insert inbox rows in one statement and return the rows actually inserted."""
+    if not rows:
+        return []
+
+    async def fetch_inserted(database, cursor):  # noqa: ARG001
+        return [
+            (str(row[0]), str(row[1]), int(row[2]), int(row[3]))
+            for row in await cursor.fetchall()
+        ]
+
+    event_ids, topics, partitions, offsets = zip(*rows)
+    return await get_ops_database().aio_execute_sql(
+        """
+        INSERT INTO ingestion_event (event_id, topic, "partition", "offset", processed_at,
+                                     created_at, updated_at)
+        SELECT event_id, topic, partition, incoming."offset", NOW(), NOW(), NOW()
+        FROM UNNEST(%s::text[], %s::text[], %s::integer[], %s::bigint[])
+             AS incoming(event_id, topic, partition, "offset")
+        ON CONFLICT DO NOTHING
+        RETURNING event_id, topic, "partition", "offset"
+        """,
+        (list(event_ids), list(topics), list(partitions), list(offsets)),
+        fetch_results=fetch_inserted,
+    )
+
+
 async def insert_order_snapshot(
     *,
     snapshot_id: str,
@@ -972,14 +1001,48 @@ async def insert_order_snapshot_line(
     )
 
 
+async def insert_order_snapshot_lines(
+    *, snapshot_id: str, lines: Sequence[tuple[int, str, dict[str, Any]]]
+) -> int:
+    """Stage unique lines in one statement and return the inserted line count."""
+    if not lines:
+        return 0
+
+    async def fetch_count(database, cursor):  # noqa: ARG001
+        return len(await cursor.fetchall())
+
+    payload = [
+        {"line_no": line_no, "order_id": order_id, "payload": value}
+        for line_no, order_id, value in lines
+    ]
+    return await get_ops_database().aio_execute_sql(
+        """
+        INSERT INTO order_snapshot_line (
+            snapshot_id, line_no, order_id, payload, created_at, updated_at
+        )
+        SELECT %s, incoming.line_no, incoming.order_id, incoming.payload, NOW(), NOW()
+        FROM jsonb_to_recordset(%s::jsonb)
+             AS incoming(line_no integer, order_id text, payload jsonb)
+        ON CONFLICT DO NOTHING
+        RETURNING id
+        """,
+        (snapshot_id, Json(payload)),
+        fetch_results=fetch_count,
+    )
+
+
 async def increment_snapshot_received_count(snapshot_id: str) -> None:
+    await increment_snapshot_received_count_by(snapshot_id, 1)
+
+
+async def increment_snapshot_received_count_by(snapshot_id: str, count: int) -> None:
     await get_ops_database().aio_execute_sql(
         """
         UPDATE order_snapshot
-        SET received_count = received_count + 1, updated_at = NOW()
+        SET received_count = received_count + %s, updated_at = NOW()
         WHERE id = %s
         """,
-        (snapshot_id,),
+        (count, snapshot_id),
     )
 
 
@@ -1113,9 +1176,10 @@ __all__ = [
     "finish_node_instance", "complete_owned_node", "get_node_instance", "get_nodes_for_job",
     "reset_running_nodes", "update_job_checkpoint", "set_job_blocked",
     "put_artefact", "get_artefact", "resolve_artefacts",
-    "write_span", "insert_ingestion_event", "insert_order_snapshot",
-    "lock_order_snapshot", "insert_order_snapshot_line",
-    "increment_snapshot_received_count", "read_order_snapshot_lines",
+    "write_span", "insert_ingestion_event", "insert_ingestion_events", "insert_order_snapshot",
+    "lock_order_snapshot", "insert_order_snapshot_line", "insert_order_snapshot_lines",
+    "increment_snapshot_received_count", "increment_snapshot_received_count_by",
+    "read_order_snapshot_lines",
     "set_snapshot_verifying", "finish_snapshot_validation",
     "activate_ready_order_snapshot", "get_active_order_snapshot",
     "expire_receiving_order_snapshots",

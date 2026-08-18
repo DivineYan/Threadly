@@ -189,6 +189,8 @@ class KafkaSettings:
     poll_records: int = 100
     queue_capacity: int = 1000
     processor_concurrency: int = 4
+    microbatch_size: int = 250
+    microbatch_flush_timeout_ms: int = 100
     pause_high_watermark: int = 800
     resume_low_watermark: int = 400
     batch_deadline_seconds: int = 300
@@ -200,6 +202,8 @@ class KafkaSettings:
             ("poll records", self.poll_records),
             ("queue capacity", self.queue_capacity),
             ("processor concurrency", self.processor_concurrency),
+            ("microbatch size", self.microbatch_size),
+            ("microbatch flush timeout", self.microbatch_flush_timeout_ms),
             ("pause high watermark", self.pause_high_watermark),
             ("batch deadline", self.batch_deadline_seconds),
             ("outbox poll interval", self.outbox_poll_interval_seconds),
@@ -222,6 +226,10 @@ class KafkaSettings:
             poll_records=_int_env("KAFKA_POLL_RECORDS", 100),
             queue_capacity=_int_env("KAFKA_QUEUE_CAPACITY", 1000),
             processor_concurrency=_int_env("KAFKA_PROCESSOR_CONCURRENCY", 4),
+            microbatch_size=_int_env("KAFKA_MICROBATCH_SIZE", 250),
+            microbatch_flush_timeout_ms=_int_env(
+                "KAFKA_MICROBATCH_FLUSH_TIMEOUT_MS", 100
+            ),
             pause_high_watermark=_int_env("KAFKA_PAUSE_HIGH_WATERMARK", 800),
             resume_low_watermark=_int_env("KAFKA_RESUME_LOW_WATERMARK", 400),
             batch_deadline_seconds=_int_env("KAFKA_BATCH_DEADLINE_SECONDS", 300),

@@ -20,6 +20,34 @@ def _event(event_id: str) -> dict:
     }
 
 
+def _line_event(offset: int, *, batch_id: str = "batch-1") -> dict:
+    return {
+        "event_id": f"line-{offset}",
+        "event_type": "ORDER_LINE",
+        "platform": "shopify",
+        "shop_id": "shop-1",
+        "batch_id": batch_id,
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
+        "line_no": offset,
+        "order_id": f"order-{offset}",
+        "payload": {"offset": offset},
+    }
+
+
+def _completed_event(event_id: str) -> dict:
+    return {
+        "event_id": event_id,
+        "event_type": "BATCH_COMPLETED",
+        "platform": "shopify",
+        "shop_id": "shop-1",
+        "batch_id": "batch-1",
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
+        "expected_count": 2,
+        "checksum_algorithm": "sha256",
+        "checksum": "0" * 64,
+    }
+
+
 class _FakeConsumer:
     instances = []
     records = []
@@ -71,12 +99,12 @@ class _FakeConsumer:
         self.actions.append(("resume", set(partitions)))
 
 
-def _record(offset: int):
+def _record(offset: int, value=None):
     return SimpleNamespace(
         topic="order.snapshot.v1",
         partition=0,
         offset=offset,
-        value=_event(f"event-{offset}"),
+        value=value or _event(f"event-{offset}"),
     )
 
 
@@ -127,6 +155,83 @@ def test_commit_happens_only_after_processor_success():
         await _wait_until(lambda: len(fake.commits) == 1)
         committed = fake.commits[0][_FakeConsumer.partition]
         assert committed == 6
+        await consumer.stop()
+
+    asyncio.run(scenario())
+
+
+def test_contiguous_lines_use_batch_callback_and_controls_preserve_order():
+    async def scenario():
+        _FakeConsumer.records = [
+            _record(1, _event("start")),
+            _record(2, _line_event(1)),
+            _record(3, _line_event(2)),
+            _record(4, _completed_event("complete")),
+        ]
+        calls = []
+
+        async def process(event, metadata):
+            calls.append(("single", event.event_type, metadata["offset"]))
+
+        async def process_batch(records):
+            calls.append(
+                (
+                    "batch",
+                    [event.line_no for event, _ in records],
+                    [metadata["offset"] for _, metadata in records],
+                )
+            )
+
+        consumer = consumer_module.KafkaOrderConsumer(
+            _settings(microbatch_size=250), process, process_batch=process_batch
+        )
+        await consumer.start()
+        fake = _FakeConsumer.instances[0]
+        await _wait_until(
+            lambda: bool(fake.commits)
+            and fake.commits[-1][_FakeConsumer.partition] == 5
+        )
+
+        assert calls == [
+            ("single", "BATCH_STARTED", 1),
+            ("batch", [1, 2], [2, 3]),
+            ("single", "BATCH_COMPLETED", 4),
+        ]
+        await consumer.stop()
+
+    asyncio.run(scenario())
+
+
+def test_microbatch_offsets_commit_only_after_batch_callback_returns():
+    async def scenario():
+        _FakeConsumer.records = [
+            _record(10, _line_event(1)),
+            _record(11, _line_event(2)),
+        ]
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def process(event, metadata):
+            raise AssertionError("line microbatch must not use the single callback")
+
+        async def process_batch(records):
+            assert [metadata["offset"] for _, metadata in records] == [10, 11]
+            entered.set()
+            await release.wait()
+
+        consumer = consumer_module.KafkaOrderConsumer(
+            _settings(microbatch_flush_timeout_ms=1),
+            process,
+            process_batch=process_batch,
+        )
+        await consumer.start()
+        fake = _FakeConsumer.instances[0]
+        await entered.wait()
+        assert fake.commits == []
+
+        release.set()
+        await _wait_until(lambda: bool(fake.commits))
+        assert fake.commits[-1][_FakeConsumer.partition] == 12
         await consumer.stop()
 
     asyncio.run(scenario())
