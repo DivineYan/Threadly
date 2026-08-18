@@ -1,0 +1,1 @@
+"""Order-ingestion event contracts."""
