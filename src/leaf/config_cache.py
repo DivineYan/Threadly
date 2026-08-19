@@ -21,6 +21,7 @@ class LeafStaticConfig:
     timeout_ms: int
     retry: int
     fallback_leaf_code: str | None
+    concurrency_limit: int | None  # M6: 全局并发上限(null=不限流)
     meta: dict[str, Any] | None
     updated_at: datetime
 
@@ -55,11 +56,15 @@ class LeafConfigCache:
         clock: Callable[[], float] = time.monotonic,
         static_loader: Callable[[str], Awaitable[Any]] = load_leaf_static,
         control_loader: Callable[[str], Awaitable[tuple[bool, datetime] | None]] = load_leaf_control,
+        l2: Any | None = None,
+        l2_ttl_seconds: int = 300,
     ) -> None:
         self.ttl_seconds = ttl_seconds
         self.clock = clock
         self.static_loader = static_loader
         self.control_loader = control_loader
+        self._l2 = l2  # RedisCache; None=不接 L2(测试态)
+        self._l2_ttl = l2_ttl_seconds
         self._entries: dict[str, tuple[float, LeafStaticConfig]] = {}
         self._inflight: dict[str, asyncio.Task[LeafStaticConfig | None]] = {}
 
@@ -85,6 +90,12 @@ class LeafConfigCache:
             if now < expires_at and config.updated_at == updated_at:
                 return _copy_config(config)
 
+        # M6: L1 miss → L2(updated_at 校验, 与 control 实时读一致)
+        l2_config = await self._l2_get_static(code, updated_at)
+        if l2_config is not None:
+            self._entries[code] = (self.clock() + self.ttl_seconds, l2_config)
+            return _copy_config(l2_config)
+
         try:
             config = await self._load_static_config(code)
         except Exception as exc:
@@ -96,8 +107,34 @@ class LeafConfigCache:
         if config is None:
             return None
 
+        await self._l2_set_static(code, config)
         self._entries[code] = (self.clock() + self.ttl_seconds, config)
         return _copy_config(config)
+
+    # ---- L2(降级: None/miss → None) ----
+
+    async def _l2_get_static(self, code: str, updated_at: datetime) -> LeafStaticConfig | None:
+        if self._l2 is None:
+            return None
+        data = await self._l2.get_json(f"leaf:static:{code}")
+        if data is None:
+            return None
+        try:
+            config = _dict_to_static_config(data)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if config.updated_at != updated_at:
+            return None  # L2 滞后, 弃用
+        return config
+
+    async def _l2_set_static(self, code: str, config: LeafStaticConfig) -> None:
+        if self._l2 is None:
+            return
+        await self._l2.set_json(f"leaf:static:{code}", _static_config_to_dict(config), self._l2_ttl)
+
+    def invalidate(self, code: str) -> None:
+        """Pub/Sub 收到 cfg:leaf:{code} 时清本地 L1."""
+        self._entries.pop(code, None)
 
     async def _load_static_config(self, code: str) -> LeafStaticConfig | None:
         task = self._inflight.get(code)
@@ -140,6 +177,7 @@ def _to_static_config(registration: Any) -> LeafStaticConfig:
         timeout_ms=registration.timeout_ms,
         retry=registration.retry,
         fallback_leaf_code=registration.fallback_leaf_code,
+        concurrency_limit=getattr(registration, "concurrency_limit", None),
         meta=copy.deepcopy(registration.meta),
         updated_at=registration.updated_at,
     )
@@ -154,8 +192,41 @@ def _copy_config(config: LeafStaticConfig) -> LeafStaticConfig:
         timeout_ms=config.timeout_ms,
         retry=config.retry,
         fallback_leaf_code=config.fallback_leaf_code,
+        concurrency_limit=config.concurrency_limit,
         meta=copy.deepcopy(config.meta),
         updated_at=config.updated_at,
+    )
+
+
+def _static_config_to_dict(config: LeafStaticConfig) -> dict[str, Any]:
+    return {
+        "code": config.code,
+        "kind": config.kind,
+        "base_url": config.base_url,
+        "auth_config": copy.deepcopy(config.auth_config),
+        "timeout_ms": config.timeout_ms,
+        "retry": config.retry,
+        "fallback_leaf_code": config.fallback_leaf_code,
+        "concurrency_limit": config.concurrency_limit,
+        "meta": copy.deepcopy(config.meta),
+        "updated_at": config.updated_at.isoformat() if config.updated_at else None,
+    }
+
+
+def _dict_to_static_config(data: dict[str, Any]) -> LeafStaticConfig:
+    raw = data.get("updated_at")
+    updated_at = datetime.fromisoformat(raw) if isinstance(raw, str) else raw
+    return LeafStaticConfig(
+        code=data["code"],
+        kind=data["kind"],
+        base_url=data["base_url"],
+        auth_config=copy.deepcopy(data.get("auth_config")),
+        timeout_ms=data["timeout_ms"],
+        retry=data["retry"],
+        fallback_leaf_code=data.get("fallback_leaf_code"),
+        concurrency_limit=data.get("concurrency_limit"),
+        meta=copy.deepcopy(data.get("meta")),
+        updated_at=updated_at,
     )
 
 

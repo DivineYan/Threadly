@@ -13,7 +13,14 @@ from collections.abc import AsyncIterator
 from typing import Any, Optional, Sequence
 from psycopg2.extras import Json
 
-from src.database.models import Artefact, Job, NodeInstance, Span, WorkflowTemplate
+from src.database.models import (
+    Artefact,
+    Job,
+    NodeInstance,
+    OrderSnapshot,
+    Span,
+    WorkflowTemplate,
+)
 from src.database import get_ops_database
 from src.utils import generate_id
 
@@ -394,8 +401,19 @@ async def find_job_by_idempotency_key(key: str) -> Optional[Job]:
 # ---- WorkflowTemplate ----
 
 async def get_active_template(template_code: str) -> Optional[WorkflowTemplate]:
-    """加载模板. 注: Job 已绑 template_version, M2 起应按版本取; M1 取 active."""
+    """加载 active 模板(入队/解析用, 绑定 version 到 Job). 取当前指针指向的版本."""
     return await WorkflowTemplate.aio_get_or_none(WorkflowTemplate.code == template_code)
+
+
+async def get_template_by_version(
+    template_code: str, version: int
+) -> Optional[WorkflowTemplate]:
+    """按 code+version 取不可变快照(M6). Worker 执行用: 读 Job 入队时绑定的 version,
+    与 active 切换解耦, 模板发布不影响执行中 Job."""
+    return await WorkflowTemplate.aio_get_or_none(
+        (WorkflowTemplate.code == template_code)
+        & (WorkflowTemplate.version == version)
+    )
 
 
 # ---- NodeInstance ----
@@ -852,12 +870,317 @@ async def write_span(
     return span_id
 
 
+# ---- Order ingestion ----
+
+async def insert_ingestion_event(
+    event_id: str,
+    topic: str,
+    partition: int,
+    offset: int,
+) -> bool:
+    """Insert one inbox row, returning False for an already-seen event/position."""
+
+    async def fetch_inserted(database, cursor):  # noqa: ARG001
+        return await cursor.fetchone() is not None
+
+    return await get_ops_database().aio_execute_sql(
+        """
+        INSERT INTO ingestion_event (event_id, topic, "partition", "offset", processed_at,
+                                     created_at, updated_at)
+        VALUES (%s, %s, %s, %s, NOW(), NOW(), NOW())
+        ON CONFLICT DO NOTHING
+        RETURNING id
+        """,
+        (event_id, topic, partition, offset),
+        fetch_results=fetch_inserted,
+    )
+
+
+async def insert_ingestion_events(
+    rows: Sequence[tuple[str, str, int, int]],
+) -> list[tuple[str, str, int, int]]:
+    """Insert inbox rows in one statement and return the rows actually inserted."""
+    if not rows:
+        return []
+
+    async def fetch_inserted(database, cursor):  # noqa: ARG001
+        return [
+            (str(row[0]), str(row[1]), int(row[2]), int(row[3]))
+            for row in await cursor.fetchall()
+        ]
+
+    event_ids, topics, partitions, offsets = zip(*rows)
+    return await get_ops_database().aio_execute_sql(
+        """
+        INSERT INTO ingestion_event (event_id, topic, "partition", "offset", processed_at,
+                                     created_at, updated_at)
+        SELECT event_id, topic, partition, incoming."offset", NOW(), NOW(), NOW()
+        FROM UNNEST(%s::text[], %s::text[], %s::integer[], %s::bigint[])
+             AS incoming(event_id, topic, partition, "offset")
+        ON CONFLICT DO NOTHING
+        RETURNING event_id, topic, "partition", "offset"
+        """,
+        (list(event_ids), list(topics), list(partitions), list(offsets)),
+        fetch_results=fetch_inserted,
+    )
+
+
+async def insert_order_snapshot(
+    *,
+    snapshot_id: str,
+    platform: str,
+    shop_id: str,
+    batch_id: str,
+    expected_count: int,
+    deadline_at: datetime,
+) -> bool:
+    """Create a receiving manifest unless the scoped batch already exists."""
+
+    async def fetch_inserted(database, cursor):  # noqa: ARG001
+        return await cursor.fetchone() is not None
+
+    return await get_ops_database().aio_execute_sql(
+        """
+        INSERT INTO order_snapshot (
+            id, platform, shop_id, batch_id, expected_count, received_count,
+            deadline_at, status, created_at, updated_at
+        )
+        VALUES (%s, %s, %s, %s, %s, 0, %s, 'RECEIVING', NOW(), NOW())
+        ON CONFLICT (platform, shop_id, batch_id) DO NOTHING
+        RETURNING id
+        """,
+        (snapshot_id, platform, shop_id, batch_id, expected_count, deadline_at),
+        fetch_results=fetch_inserted,
+    )
+
+
+async def lock_order_snapshot(
+    platform: str,
+    shop_id: str,
+    batch_id: str,
+) -> Optional[OrderSnapshot]:
+    """Load and lock a scoped manifest for an ingestion state transition."""
+
+    async def fetch_snapshot(database, cursor):  # noqa: ARG001
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        columns = [column.name for column in cursor.description]
+        return OrderSnapshot(**dict(zip(columns, row)))
+
+    return await get_ops_database().aio_execute_sql(
+        """
+        SELECT * FROM order_snapshot
+        WHERE platform = %s AND shop_id = %s AND batch_id = %s
+        FOR UPDATE
+        """,
+        (platform, shop_id, batch_id),
+        fetch_results=fetch_snapshot,
+    )
+
+
+async def insert_order_snapshot_line(
+    *, snapshot_id: str, line_no: int, order_id: str, payload: dict[str, Any]
+) -> bool:
+    """Stage a unique line, deduplicating both line and order identities."""
+
+    async def fetch_inserted(database, cursor):  # noqa: ARG001
+        return await cursor.fetchone() is not None
+
+    return await get_ops_database().aio_execute_sql(
+        """
+        INSERT INTO order_snapshot_line (
+            snapshot_id, line_no, order_id, payload, created_at, updated_at
+        )
+        VALUES (%s, %s, %s, %s, NOW(), NOW())
+        ON CONFLICT DO NOTHING
+        RETURNING id
+        """,
+        (snapshot_id, line_no, order_id, Json(payload)),
+        fetch_results=fetch_inserted,
+    )
+
+
+async def insert_order_snapshot_lines(
+    *, snapshot_id: str, lines: Sequence[tuple[int, str, dict[str, Any]]]
+) -> int:
+    """Stage unique lines in one statement and return the inserted line count."""
+    if not lines:
+        return 0
+
+    async def fetch_count(database, cursor):  # noqa: ARG001
+        return len(await cursor.fetchall())
+
+    payload = [
+        {"line_no": line_no, "order_id": order_id, "payload": value}
+        for line_no, order_id, value in lines
+    ]
+    return await get_ops_database().aio_execute_sql(
+        """
+        INSERT INTO order_snapshot_line (
+            snapshot_id, line_no, order_id, payload, created_at, updated_at
+        )
+        SELECT %s, incoming.line_no, incoming.order_id, incoming.payload, NOW(), NOW()
+        FROM jsonb_to_recordset(%s::jsonb)
+             AS incoming(line_no integer, order_id text, payload jsonb)
+        ON CONFLICT DO NOTHING
+        RETURNING id
+        """,
+        (snapshot_id, Json(payload)),
+        fetch_results=fetch_count,
+    )
+
+
+async def increment_snapshot_received_count(snapshot_id: str) -> None:
+    await increment_snapshot_received_count_by(snapshot_id, 1)
+
+
+async def increment_snapshot_received_count_by(snapshot_id: str, count: int) -> None:
+    await get_ops_database().aio_execute_sql(
+        """
+        UPDATE order_snapshot
+        SET received_count = received_count + %s, updated_at = NOW()
+        WHERE id = %s
+        """,
+        (count, snapshot_id),
+    )
+
+
+async def read_order_snapshot_lines(snapshot_id: str) -> list[dict[str, Any]]:
+    """Read the persisted canonical checksum inputs in line-number order."""
+
+    async def fetch_lines(database, cursor):  # noqa: ARG001
+        rows = await cursor.fetchall()
+        return [
+            {"line_no": row[0], "order_id": row[1], "payload": row[2]}
+            for row in rows
+        ]
+
+    return await get_ops_database().aio_execute_sql(
+        """
+        SELECT line_no, order_id, payload
+        FROM order_snapshot_line
+        WHERE snapshot_id = %s
+        ORDER BY line_no ASC
+        """,
+        (snapshot_id,),
+        fetch_results=fetch_lines,
+    )
+
+
+async def set_snapshot_verifying(snapshot_id: str) -> None:
+    await get_ops_database().aio_execute_sql(
+        """
+        UPDATE order_snapshot SET status = 'VERIFYING', updated_at = NOW()
+        WHERE id = %s AND status = 'RECEIVING'
+        """,
+        (snapshot_id,),
+    )
+
+
+async def finish_snapshot_validation(
+    snapshot_id: str,
+    *,
+    status: str,
+    expected_checksum: str,
+    actual_checksum: str,
+) -> None:
+    await get_ops_database().aio_execute_sql(
+        """
+        UPDATE order_snapshot
+        SET status = %s, expected_checksum = %s, actual_checksum = %s, updated_at = NOW()
+        WHERE id = %s AND status = 'VERIFYING'
+        """,
+        (status, expected_checksum, actual_checksum, snapshot_id),
+    )
+
+
+async def activate_ready_order_snapshot(snapshot_id: str) -> None:
+    """Point the scope at a ready snapshot and enqueue its trigger exactly once."""
+    await get_ops_database().aio_execute_sql(
+        """
+        WITH ready_snapshot AS MATERIALIZED (
+            SELECT id, platform, shop_id, batch_id
+            FROM order_snapshot
+            WHERE id = %s AND status = 'READY'
+        ), activated AS (
+            INSERT INTO active_order_snapshot (
+                platform, shop_id, snapshot_id, created_at, updated_at
+            )
+            SELECT platform, shop_id, id, NOW(), NOW()
+            FROM ready_snapshot
+            ON CONFLICT (platform, shop_id) DO UPDATE
+            SET snapshot_id = EXCLUDED.snapshot_id, updated_at = NOW()
+            RETURNING snapshot_id
+        )
+        INSERT INTO outbox_event (
+            aggregate_type, aggregate_id, event_type, payload, status,
+            created_at, updated_at
+        )
+        SELECT
+            'ORDER_SNAPSHOT', ready.id, 'SNAPSHOT_READY',
+            jsonb_build_object(
+                'snapshot_id', ready.id,
+                'platform', ready.platform,
+                'shop_id', ready.shop_id,
+                'batch_id', ready.batch_id
+            ),
+            'PENDING', NOW(), NOW()
+        FROM ready_snapshot AS ready
+        JOIN activated AS active ON active.snapshot_id = ready.id
+        ON CONFLICT (aggregate_type, aggregate_id, event_type) DO NOTHING
+        """,
+        (snapshot_id,),
+    )
+
+
+async def get_active_order_snapshot(
+    platform: str,
+    shop_id: str,
+) -> Optional[OrderSnapshot]:
+    """Return the active snapshot only while it is ready for downstream work."""
+
+    async def fetch_snapshot(database, cursor):  # noqa: ARG001
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        columns = [column.name for column in cursor.description]
+        return OrderSnapshot(**dict(zip(columns, row)))
+
+    return await get_ops_database().aio_execute_sql(
+        """
+        SELECT snapshot.*
+        FROM active_order_snapshot AS active
+        JOIN order_snapshot AS snapshot ON snapshot.id = active.snapshot_id
+        WHERE active.platform = %s AND active.shop_id = %s
+          AND snapshot.status IN ('READY', 'TRIGGERED')
+        """,
+        (platform, shop_id),
+        fetch_results=fetch_snapshot,
+    )
+
+
+async def expire_receiving_order_snapshots(now: datetime) -> int:
+    """Expire only incomplete manifests whose deadline has passed."""
+    return await (
+        OrderSnapshot.update(status="EXPIRED", updated_at=now)
+        .where(OrderSnapshot.status == "RECEIVING", OrderSnapshot.deadline_at < now)
+        .aio_execute()
+    )
+
+
 __all__ = [
     "RecoveryResult", "FencedNodeCompletion", "RuntimePreparation", "owned_job_transaction", "owned_runtime_preparation", "claim_queued_jobs", "renew_job_lease", "recover_expired_jobs", "create_job_with_input", "fetch_queued_jobs", "claim_job", "finish_job", "finish_owned_job", "get_job", "get_job_by_run",
-    "find_job_by_idempotency_key", "get_active_template",
+    "find_job_by_idempotency_key", "get_active_template", "get_template_by_version",
     "create_node_instance", "fetch_runnable_nodes", "claim_node_instance", "claim_owned_node",
     "finish_node_instance", "complete_owned_node", "get_node_instance", "get_nodes_for_job",
     "reset_running_nodes", "update_job_checkpoint", "set_job_blocked",
     "put_artefact", "get_artefact", "resolve_artefacts",
-    "write_span",
+    "write_span", "insert_ingestion_event", "insert_ingestion_events", "insert_order_snapshot",
+    "lock_order_snapshot", "insert_order_snapshot_line", "insert_order_snapshot_lines",
+    "increment_snapshot_received_count", "increment_snapshot_received_count_by",
+    "read_order_snapshot_lines",
+    "set_snapshot_verifying", "finish_snapshot_validation",
+    "activate_ready_order_snapshot", "get_active_order_snapshot",
+    "expire_receiving_order_snapshots",
 ]

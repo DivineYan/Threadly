@@ -18,9 +18,14 @@ from loguru import logger as log
 from src.config import DatabaseSettings, Settings
 from src.database.models import (
     Artefact,
+    ActiveOrderSnapshot,
+    IngestionEvent,
     Job,
     LeafRegistration,
     NodeInstance,
+    OrderSnapshot,
+    OrderSnapshotLine,
+    OutboxEvent,
     SchemaVersion,
     Span,
     Trigger,
@@ -213,4 +218,9 @@ __all__ = [
     "get_ops_database",
     "get_guardrail_database",
     "run_all_migrations",
+    "IngestionEvent",
+    "OrderSnapshot",
+    "OrderSnapshotLine",
+    "ActiveOrderSnapshot",
+    "OutboxEvent",
 ]

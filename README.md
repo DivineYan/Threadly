@@ -51,6 +51,7 @@ Cogniflow 把这套同构搬到跨境电商:不管具体叶子(履约 API / 生�
 | [docs/scenario.md](docs/scenario.md) | 三条业务线的用户故事 + 运营后台职责边界。 |
 | [docs/backend-tech.md](docs/backend-tech.md) | 三主轴 + 治理子能力(含 prompt 灰度横切)+ 数据快照 lineage。 |
 | [docs/middleware-origins.md](docs/middleware-origins.md) | 借鉴的中间件技术:来源→原理→迁移→复用对照。 |
+| [docs/kafka-order-ingestion-runbook.md](docs/kafka-order-ingestion-runbook.md) | Kafka 订单快照摄入的启动、恢复、压测与故障注入。 |
 
 ## 技术栈(沿用 ir-ops)
 

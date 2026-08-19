@@ -12,7 +12,9 @@ from peewee import (
     AutoField,
     BooleanField,
     CharField,
+    CompositeKey,
     DateTimeField,
+    BigIntegerField,
     IntegerField,
     SmallIntegerField,
     TextField,
@@ -373,6 +375,88 @@ class Comment(OpsBaseModel):
         )
 
 
+# ==================== ops 库:订单摄入 ====================
+
+class IngestionEvent(OpsBaseModel):
+    """Kafka inbox record used to deduplicate at-least-once delivery."""
+
+    id = AutoField()
+    event_id = CharField(max_length=64, unique=True)
+    topic = CharField(max_length=128)
+    partition = IntegerField()
+    offset = BigIntegerField()
+    processed_at = DateTimeField(default=_utcnow)
+
+    class Meta:
+        table_name = "ingestion_event"
+        indexes = ((('topic', 'partition', 'offset'), True),)
+
+
+class OrderSnapshot(OpsBaseModel):
+    """Manifest for one scoped order snapshot batch."""
+
+    id = CharField(max_length=64, primary_key=True)
+    platform = CharField(max_length=64)
+    shop_id = CharField(max_length=64)
+    batch_id = CharField(max_length=128)
+    expected_count = IntegerField()
+    received_count = IntegerField(default=0)
+    expected_checksum = CharField(max_length=64, null=True)
+    actual_checksum = CharField(max_length=64, null=True)
+    deadline_at = DateTimeField()
+    status = CharField(max_length=16, default="RECEIVING")
+    triggered_job_id = CharField(max_length=64, null=True)
+
+    class Meta:
+        table_name = "order_snapshot"
+        indexes = ((('platform', 'shop_id', 'batch_id'), True),)
+
+
+class OrderSnapshotLine(OpsBaseModel):
+    """A staged order line belonging to an order snapshot."""
+
+    id = AutoField()
+    snapshot_id = CharField(max_length=64)
+    line_no = IntegerField()
+    order_id = CharField(max_length=128)
+    payload = BinaryJSONField()
+
+    class Meta:
+        table_name = "order_snapshot_line"
+        indexes = (
+            (('snapshot_id', 'line_no'), True),
+            (('snapshot_id', 'order_id'), True),
+        )
+
+
+class ActiveOrderSnapshot(OpsBaseModel):
+    """Current complete snapshot pointer for a platform/shop scope."""
+
+    platform = CharField(max_length=64)
+    shop_id = CharField(max_length=64)
+    snapshot_id = CharField(max_length=64)
+
+    class Meta:
+        table_name = "active_order_snapshot"
+        primary_key = CompositeKey("platform", "shop_id")
+
+
+class OutboxEvent(OpsBaseModel):
+    """Reliable trigger record written with snapshot activation."""
+
+    id = AutoField()
+    aggregate_type = CharField(max_length=64)
+    aggregate_id = CharField(max_length=64)
+    event_type = CharField(max_length=64)
+    payload = BinaryJSONField()
+    status = CharField(max_length=16, default="PENDING")
+    published_at = DateTimeField(null=True)
+
+    class Meta:
+        table_name = "outbox_event"
+        indexes = ((('aggregate_type', 'aggregate_id', 'event_type'), True),)
+
+
 class SchemaVersion(AioModel):
     """迁移版本账本(给 migrate_runner 用, 与业务无关)."""
 
@@ -402,6 +486,7 @@ class LeafRegistration(GuardrailBaseModel):
     timeout_ms = IntegerField(default=30000)
     retry = SmallIntegerField(default=0)
     fallback_leaf_code = CharField(max_length=64, null=True)
+    concurrency_limit = IntegerField(null=True)  # M6: 全局并发上限(null=不限流)
     meta = BinaryJSONField(null=True)
 
     class Meta:
@@ -459,6 +544,11 @@ __all__ = [
     "ExperimentMetricSnapshot",
     "AnalysisResult",
     "Comment",
+    "IngestionEvent",
+    "OrderSnapshot",
+    "OrderSnapshotLine",
+    "ActiveOrderSnapshot",
+    "OutboxEvent",
     "SchemaVersion",
     "LeafRegistration",
     "SensitiveKeyword",

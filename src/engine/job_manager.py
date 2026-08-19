@@ -20,6 +20,7 @@ from src.engine.slot_pool import SlotPool, SinglePool
 from src.engine.template_cache import TemplateCache, TemplateSnapshot
 from src.engine.workflow_runner import WorkflowRunner
 from src.engine.job_lease import JobLeaseGuard, JobLeaseLost
+from src.engine.redis_client import redis_cache
 
 
 class JobManager:
@@ -28,7 +29,9 @@ class JobManager:
     def __init__(self, engine_settings: EngineSettings) -> None:
         self.settings = engine_settings
         self.slot_pool: SlotPool = SinglePool(engine_settings.slot_pool_size)
-        self.template_cache = TemplateCache(loader=dao.get_active_template)
+        self.template_cache = TemplateCache(
+            loader=dao.get_active_template, l2=redis_cache,
+        )
         self.worker_id = f"worker-{uuid4().hex}"
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
